@@ -20,12 +20,13 @@ use rune::{
 use std::collections::HashSet;
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use theme::{Pal, ThemeId};
 use wt_core::Pricing;
 use wt_store::report::{DayPoint, DeviceInfo, Query, Report, Row, ToolRow};
-use wt_store::sync::{self, SyncConfig, SyncOutcome};
+use wt_store::sync::{self, SyncConfig, SyncOutcome, SyncRole};
 use wt_store::{Store, default_db_path, pricing_cache_path};
 
 const PERIODS: [u32; 4] = [7, 30, 90, 365];
@@ -144,6 +145,8 @@ enum Job {
 }
 
 enum SyncAction {
+    Host,
+    JoinDirect { code: String },
     Create { folder: String },
     Join { folder: String, code: String },
     Run,
@@ -195,6 +198,7 @@ struct App {
     sync_folder: TextEdit,
     sync_code_input: TextEdit,
     show_code: bool,
+    show_folder_sync: bool,
 }
 
 impl App {
@@ -308,6 +312,25 @@ impl App {
         self.send_sync(SyncAction::Join { folder, code });
     }
 
+    fn sync_host(&mut self) {
+        if self.sync_busy {
+            return;
+        }
+        self.send_sync(SyncAction::Host);
+    }
+
+    fn sync_join_direct(&mut self) {
+        if self.sync_busy {
+            return;
+        }
+        let code = self.sync_code_input.text.trim().to_string();
+        if code.is_empty() {
+            self.sync_error = Some("Paste the pairing code from the host computer.".to_string());
+            return;
+        }
+        self.send_sync(SyncAction::JoinDirect { code });
+    }
+
     fn sync_run(&mut self) {
         if self.sync.is_none() || self.sync_busy {
             return;
@@ -361,6 +384,7 @@ impl App {
                             }
                             if had && self.sync.is_none() {
                                 self.show_code = false;
+                                self.show_folder_sync = false;
                                 self.sync_last = None;
                                 if self.filter_device.take().is_some() {
                                     self.reload();
@@ -456,6 +480,7 @@ fn init() -> App {
         sync_folder: TextEdit::default(),
         sync_code_input: TextEdit::default(),
         show_code: false,
+        show_folder_sync: false,
     }
 }
 
@@ -510,9 +535,40 @@ fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
     let mut store: Option<Store> = None;
     let mut pricing: Option<Pricing> = None;
     let mut config: Option<SyncConfig> = sync::load_config();
-    while let Ok(job) = jobs.recv() {
+    let mut last_query = Query::days(30);
+    loop {
+        let job = match jobs.recv_timeout(Duration::from_secs(15)) {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) => {
+                // Quiet background sync: only wake the UI when something moved.
+                let Some(cfg) = config.clone() else { continue };
+                let Ok(s) = ensure_store(&mut store, &db) else {
+                    continue;
+                };
+                if let Ok(outcome) = sync::sync_store(s, &cfg)
+                    && (outcome.exported_records + outcome.imported_records > 0
+                        || !outcome.errors.is_empty())
+                {
+                    deliver(
+                        &out,
+                        &slot,
+                        Msg::Synced(Box::new(SyncUpdate {
+                            config: Some(cfg),
+                            outcome: Some(outcome),
+                            error: None,
+                        })),
+                    );
+                    if let Ok(report) = s.report_query(&last_query) {
+                        deliver(&out, &slot, Msg::Loaded(Box::new(report)));
+                    }
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         match job {
             Job::Load { query } => {
+                last_query = query.clone();
                 let res = ensure_store(&mut store, &db).and_then(|s| s.report_query(&query));
                 match res {
                     Ok(report) => deliver(&out, &slot, Msg::Loaded(Box::new(report))),
@@ -520,6 +576,7 @@ fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                 }
             }
             Job::Scan { query, full } => {
+                last_query = query.clone();
                 let price = pricing.get_or_insert_with(|| {
                     Pricing::load_cache(&pricing_cache_path()).unwrap_or_else(Pricing::bundled)
                 });
@@ -561,6 +618,7 @@ fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                 }
             }
             Job::Sync { action, query } => {
+                last_query = query.clone();
                 let mut update = SyncUpdate {
                     config: config.clone(),
                     outcome: None,
@@ -569,6 +627,24 @@ fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                 let mut reload = false;
                 let res = ensure_store(&mut store, &db).and_then(|s| {
                     match action {
+                        SyncAction::Host => {
+                            let (cfg, _) = sync::create_direct_vault()?;
+                            sync::save_config(&cfg)?;
+                            s.reset_sync()?;
+                            config = Some(cfg.clone());
+                            update.config = Some(cfg.clone());
+                            update.outcome = Some(sync::sync_store(s, &cfg)?);
+                            reload = true;
+                        }
+                        SyncAction::JoinDirect { code } => {
+                            let cfg = sync::join_direct_vault(&code)?;
+                            sync::save_config(&cfg)?;
+                            s.reset_sync()?;
+                            config = Some(cfg.clone());
+                            update.config = Some(cfg.clone());
+                            update.outcome = Some(sync::sync_store(s, &cfg)?);
+                            reload = true;
+                        }
                         SyncAction::Create { folder } => {
                             let (cfg, _) = sync::create_vault(Path::new(&folder))?;
                             sync::save_config(&cfg)?;
@@ -3555,55 +3631,129 @@ fn sync_field(
 }
 
 fn sync_setup_card(s: &App, p: &Pal) -> El {
-    let folder_input = sync_field(
-        "sync-folder",
-        "Vault folder path",
-        "Path to a folder your cloud drive syncs",
-        &s.sync_folder,
-        p,
-        |s: &mut App| &mut s.sync_folder,
-    );
     let code_input = sync_field(
         "sync-code",
         "Pairing code",
-        "Paste the pairing code from the other computer",
+        if s.show_folder_sync {
+            "Paste the pairing code from the other computer"
+        } else {
+            "Paste the pairing code from the host computer"
+        },
         &s.sync_code_input,
         p,
         |s: &mut App| &mut s.sync_code_input,
     );
 
+    if s.show_folder_sync {
+        let folder_input = sync_field(
+            "sync-folder",
+            "Vault folder path",
+            "Path to a folder your cloud drive syncs",
+            &s.sync_folder,
+            p,
+            |s: &mut App| &mut s.sync_folder,
+        );
+        return card("sync-setup", p.primary, p)
+            .gap(10.0)
+            .child(card_header(
+                "Sync through a cloud folder",
+                "Point both computers at the same folder your cloud drive already syncs — Google Drive, OneDrive, iCloud Drive, Dropbox or Syncthing. Widetok writes only encrypted files there.",
+                p,
+            ))
+            .child(el().h(4.0))
+            .child(section_label("VAULT FOLDER PATH", p))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(folder_input)
+                    .child(sync_primary_button(
+                        "sync-create",
+                        "Create vault",
+                        |s: &mut App, _: &mut Tx| s.sync_create(),
+                        p,
+                    )),
+            )
+            .child(
+                text("On your first computer choose Create vault. You'll get a pairing code to paste on the next one.")
+                    .font(st_caption())
+                    .color(p.text_muted)
+                    .wrap(),
+            )
+            .child(el().h(2.0))
+            .child(hairline(p))
+            .child(el().h(2.0))
+            .child(section_label("JOIN A VAULT FROM ANOTHER COMPUTER", p))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(code_input)
+                    .child(sync_ghost_button(
+                        "sync-join",
+                        "Join vault",
+                        p.primary_hi,
+                        |s: &mut App, _: &mut Tx| s.sync_join(),
+                        p,
+                    )),
+            )
+            .child(
+                text("Enter the same cloud folder path on both computers, then paste the pairing code.")
+                    .font(st_caption())
+                    .color(p.text_muted)
+                    .wrap(),
+            )
+            .child(sync_status_line(s, p))
+            .child(
+                row().pt(4.0).child(sync_ghost_button(
+                    "sync-mode-toggle",
+                    "Use direct sync instead",
+                    p.text_secondary,
+                    |s: &mut App, _: &mut Tx| {
+                        s.show_folder_sync = false;
+                        s.sync_error = None;
+                    },
+                    p,
+                )),
+            );
+    }
+
     card("sync-setup", p.primary, p)
         .gap(10.0)
         .child(card_header(
             "Share usage across your computers",
-            "Point both computers at the same folder your cloud drive already syncs — Google Drive, OneDrive, iCloud Drive, Dropbox or Syncthing. Widetok writes only encrypted files there.",
+            "No cloud drive needed. Host the vault on your main computer, then paste its pairing code on the other one. Works over the same Wi-Fi, or over Tailscale when you're away from home.",
             p,
         ))
         .child(el().h(4.0))
-        .child(section_label("VAULT FOLDER PATH", p))
+        .child(section_label("THIS IS MY MAIN COMPUTER", p))
         .child(
             row()
                 .w_full()
-                .gap(8.0)
+                .gap(10.0)
                 .items_center()
-                .child(folder_input)
+                .flex_wrap()
                 .child(sync_primary_button(
-                    "sync-create",
-                    "Create vault",
-                    |s: &mut App, _: &mut Tx| s.sync_create(),
+                    "sync-host",
+                    "Host vault on this computer",
+                    |s: &mut App, _: &mut Tx| s.sync_host(),
                     p,
-                )),
-        )
-        .child(
-            text("On your first computer choose Create vault. You'll get a pairing code to paste on the next one.")
-                .font(st_caption())
-                .color(p.text_muted)
-                .wrap(),
+                ))
+                .child(
+                    text("Stays online while Widetok is open. You'll get a pairing code to paste on the other computer.")
+                        .font(st_caption())
+                        .color(p.text_muted)
+                        .grow(1.0)
+                        .min_w(180.0)
+                        .wrap(),
+                ),
         )
         .child(el().h(2.0))
         .child(hairline(p))
         .child(el().h(2.0))
-        .child(section_label("JOIN A VAULT FROM ANOTHER COMPUTER", p))
+        .child(section_label("JOIN A COMPUTER THAT IS HOSTING", p))
         .child(
             row()
                 .w_full()
@@ -3611,20 +3761,32 @@ fn sync_setup_card(s: &App, p: &Pal) -> El {
                 .items_center()
                 .child(code_input)
                 .child(sync_ghost_button(
-                    "sync-join",
-                    "Join vault",
+                    "sync-direct-join",
+                    "Join host",
                     p.primary_hi,
-                    |s: &mut App, _: &mut Tx| s.sync_join(),
+                    |s: &mut App, _: &mut Tx| s.sync_join_direct(),
                     p,
                 )),
         )
         .child(
-            text("Enter the same cloud folder path on both computers, then paste the pairing code. The first sync waits until the cloud drive has downloaded the vault folder.")
+            text("Paste the pairing code from the host computer. Sync runs automatically every few seconds while both Widetok apps are open.")
                 .font(st_caption())
                 .color(p.text_muted)
                 .wrap(),
         )
         .child(sync_status_line(s, p))
+        .child(
+            row().pt(4.0).child(sync_ghost_button(
+                "sync-mode-toggle",
+                "Use a cloud folder instead",
+                p.text_secondary,
+                |s: &mut App, _: &mut Tx| {
+                    s.show_folder_sync = true;
+                    s.sync_error = None;
+                },
+                p,
+            )),
+        )
 }
 
 fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
@@ -3633,16 +3795,27 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
         .and_then(|r| r.facets.devices.iter().find(|d| d.is_local))
         .map(|d| d.name.clone())
         .unwrap_or_else(wt_store::hostname);
-    let code = sync::connect_code(&cfg.vault_id, &cfg.key).unwrap_or_default();
+    let code = sync::connect_code(cfg).unwrap_or_default();
     let copy_code = code.clone();
     let short_id: String = cfg.vault_id.chars().take(8).collect();
-    let mut c = card("sync-connected", p.positive, p)
-        .gap(12.0)
-        .child(card_header(
+    let direct = cfg.role != SyncRole::Folder;
+    let (title, subtitle) = match cfg.role {
+        SyncRole::Host => (
+            "Hosting this vault",
+            "Keep Widetok open on this computer. Other computers join with the pairing code below over the same Wi-Fi or Tailscale.",
+        ),
+        SyncRole::Client => (
+            "Connected to host",
+            "Usage syncs automatically every few seconds while the host computer is on and Widetok is open there.",
+        ),
+        SyncRole::Folder => (
             "Vault connected",
             "Usage from every device on this vault is merged into this app after each sync.",
-            p,
-        ))
+        ),
+    };
+    let mut c = card("sync-connected", p.positive, p)
+        .gap(12.0)
+        .child(card_header(title, subtitle, p))
         .child(
             row()
                 .w_full()
@@ -3663,9 +3836,33 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                             .color(p.text_secondary)
                             .single_line(),
                     ),
+                )
+                .child(
+                    col().gap(3.0).child(section_label("MODE", p)).child(
+                        text(match cfg.role {
+                            SyncRole::Host => "Direct · this computer hosts",
+                            SyncRole::Client => "Direct · joins a host",
+                            SyncRole::Folder => "Cloud folder",
+                        })
+                        .font(TextStyle::new(13.0, 600.0))
+                        .color(p.text)
+                        .single_line(),
+                    ),
                 ),
         )
-        .child(
+        .child(if direct {
+            col()
+                .w_full()
+                .gap(3.0)
+                .child(section_label("HOST ADDRESSES", p))
+                .child(
+                    text(cfg.hub_urls.join("\n"))
+                        .font(st_mono(12.0, 500.0))
+                        .color(p.text_secondary)
+                        .wrap()
+                        .selectable(true),
+                )
+        } else {
             col()
                 .w_full()
                 .gap(3.0)
@@ -3676,8 +3873,8 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                         .color(p.text_secondary)
                         .wrap()
                         .selectable(true),
-                ),
-        )
+                )
+        })
         .child(
             row()
                 .w_full()
@@ -3690,17 +3887,21 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                     |s: &mut App, _: &mut Tx| s.sync_run(),
                     p,
                 ))
-                .child(sync_ghost_button(
-                    "sync-toggle-code",
-                    if s.show_code {
-                        "Hide pairing code"
-                    } else {
-                        "Show pairing code"
-                    },
-                    p.primary_hi,
-                    |s: &mut App, _: &mut Tx| s.show_code = !s.show_code,
-                    p,
-                ))
+                .child(if cfg.role != SyncRole::Client {
+                    sync_ghost_button(
+                        "sync-toggle-code",
+                        if s.show_code {
+                            "Hide pairing code"
+                        } else {
+                            "Show pairing code"
+                        },
+                        p.primary_hi,
+                        |s: &mut App, _: &mut Tx| s.show_code = !s.show_code,
+                        p,
+                    )
+                } else {
+                    el()
+                })
                 .child(sync_ghost_button(
                     "sync-leave",
                     "Leave vault",
@@ -3709,7 +3910,7 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                     p,
                 )),
         );
-    if s.show_code && !code.is_empty() {
+    if s.show_code && !code.is_empty() && cfg.role != SyncRole::Client {
         c = c.child(
             col()
                 .w_full()
@@ -3720,7 +3921,11 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                 .border(1.0, p.border)
                 .child(section_label("PAIRING CODE", p))
                 .child(
-                    text("Paste this on your other computer under Sync → Join vault. Anyone with this code can read this vault, so keep it between your devices.")
+                    text(if direct {
+                        "On your other computer open Sync → Join a computer that is hosting and paste this code. Anyone with this code can read this vault, so keep it between your devices."
+                    } else {
+                        "Paste this on your other computer under Sync → Join vault. Anyone with this code can read this vault, so keep it between your devices."
+                    })
                         .font(st_caption())
                         .color(p.text_muted)
                         .wrap(),
@@ -3769,13 +3974,13 @@ fn sync_devices_card(report: Option<&Report>, p: &Pal) -> El {
         .gap(10.0)
         .child(card_header(
             "Devices on this vault",
-            "Token totals for the selected period. Press Sync now after the other computer has scanned.",
+            "Token totals for the selected period. Updates on its own after each sync.",
             p,
         ));
     let devices: &[DeviceInfo] = report.map(|r| r.facets.devices.as_slice()).unwrap_or(&[]);
     if devices.len() <= 1 && !devices.iter().any(|d| !d.is_local) {
         return c.child(empty_note(
-            "No other computer has synced yet. Install Widetok on your other computer, join this vault with the pairing code, then press Sync now here.",
+            "No other computer has synced yet. Install Widetok on your other computer, join this vault with the pairing code, and its usage shows up here within a few seconds.",
             p,
         ));
     }
@@ -4135,9 +4340,18 @@ fn scene_sync(s: &mut App) {
 fn scene_sync_on(s: &mut App) {
     s.tab = Tab::Sync;
     s.sync = Some(SyncConfig {
-        folder: Path::new("C:\\Users\\You\\Google Drive\\WidetokVault").to_path_buf(),
+        folder: Path::new(
+            "C:\\Users\\You\\AppData\\Roaming\\Widetok\\vaults\\a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        )
+        .to_path_buf(),
         vault_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90".to_string(),
         key: "A".repeat(43),
+        role: SyncRole::Host,
+        port: 47821,
+        hub_urls: vec![
+            "http://100.101.102.103:47821".to_string(),
+            "http://192.168.1.42:47821".to_string(),
+        ],
     });
     s.show_code = true;
     s.sync_last = Some(SyncOutcome {
@@ -4375,6 +4589,7 @@ mod tests {
             sync_folder: TextEdit::default(),
             sync_code_input: TextEdit::default(),
             show_code: false,
+            show_folder_sync: false,
         };
         (app, job_rx, msg_tx)
     }
@@ -4704,29 +4919,42 @@ mod tests {
         assert_eq!(entries[1].name, "MacBook-Pro");
     }
 
+    fn sync_cfg_host() -> SyncConfig {
+        SyncConfig {
+            folder: Path::new("C:\\Users\\You\\AppData\\Roaming\\Widetok\\vaults\\a1b2")
+                .to_path_buf(),
+            vault_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90".to_string(),
+            key: "A".repeat(43),
+            role: SyncRole::Host,
+            port: 47821,
+            hub_urls: vec![
+                "http://100.101.102.103:47821".to_string(),
+                "http://192.168.1.42:47821".to_string(),
+            ],
+        }
+    }
+
     #[test]
-    fn sync_setup_creates_and_leaves_a_vault() {
+    fn sync_setup_hosts_direct_vault_and_shows_code() {
         let (mut app, jobs, msgs) = test_app(fixture(30, 7152));
         app.tab = Tab::Sync;
-        app.sync_folder = TextEdit::new("C:\\Drive\\WidetokVault");
         let mut rt = Runtime::new(app, view, (1280.0, 1000.0), env());
         rt.frame(0.0);
         assert!(rt.presented("sync-setup").is_some());
-        rt.click("sync-create");
+        assert!(rt.presented("sync-mode-toggle").is_some());
+        rt.click("sync-host");
         assert!(rt.state.sync_busy);
         match jobs.try_recv() {
             Ok(Job::Sync {
-                action: SyncAction::Create { folder },
+                action: SyncAction::Host,
                 ..
-            }) => assert_eq!(folder, "C:\\Drive\\WidetokVault"),
-            _ => panic!("expected a Create sync job"),
+            }) => {}
+            _ => panic!("expected a Host sync job"),
         }
-        let cfg = SyncConfig {
-            folder: Path::new("C:\\Drive\\WidetokVault").to_path_buf(),
-            vault_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90".to_string(),
-            key: "A".repeat(43),
-        };
-        let expected_code = sync::connect_code(&cfg.vault_id, &cfg.key).unwrap();
+        let cfg = sync_cfg_host();
+        let expected_code = sync::connect_code(&cfg).unwrap();
+        assert!(expected_code.len() > 70, "direct code carries host URLs");
+        assert!(sync::join_direct_vault("bad").is_err());
         msgs.send(Msg::Synced(Box::new(SyncUpdate {
             config: Some(cfg.clone()),
             outcome: Some(SyncOutcome {
@@ -4747,7 +4975,6 @@ mod tests {
         rt.frame(0.016);
         assert!(rt.presented("sync-connected").is_some());
         assert!(rt.presented("sync-code-value").is_some());
-        assert_eq!(expected_code.len(), 70);
         rt.click("sync-now");
         match jobs.try_recv() {
             Ok(Job::Sync {
@@ -4763,6 +4990,8 @@ mod tests {
         })))
         .unwrap();
         assert!(rt.state.drain());
+        rt.invalidate();
+        rt.frame(0.024);
         rt.click("sync-leave");
         match jobs.try_recv() {
             Ok(Job::Sync {
@@ -4782,6 +5011,34 @@ mod tests {
         rt.invalidate();
         rt.frame(0.032);
         assert!(rt.presented("sync-setup").is_some());
+    }
+
+    #[test]
+    fn sync_setup_toggles_folder_mode_and_joins_direct_host() {
+        let (mut app, jobs, _msgs) = test_app(fixture(30, 7152));
+        app.tab = Tab::Sync;
+        app.sync_code_input = TextEdit::new("V1RVMdirectcode");
+        let mut rt = Runtime::new(app, view, (1280.0, 1000.0), env());
+        rt.frame(0.0);
+        rt.click("sync-mode-toggle");
+        assert!(rt.state.show_folder_sync);
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(rt.presented("sync-folder").is_some());
+        assert!(rt.presented("sync-create").is_some());
+        assert!(rt.presented("sync-join").is_some());
+        rt.click("sync-mode-toggle");
+        assert!(!rt.state.show_folder_sync);
+        rt.invalidate();
+        rt.frame(0.032);
+        rt.click("sync-direct-join");
+        match jobs.try_recv() {
+            Ok(Job::Sync {
+                action: SyncAction::JoinDirect { code },
+                ..
+            }) => assert_eq!(code, "V1RVMdirectcode"),
+            _ => panic!("expected a JoinDirect sync job"),
+        }
     }
 
     #[test]

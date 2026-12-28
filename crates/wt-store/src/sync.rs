@@ -1,12 +1,14 @@
-//! End-to-end encrypted multi-device sync through a shared folder (Google Drive,
-//! OneDrive, iCloud Drive, Dropbox, Syncthing...).
+//! End-to-end encrypted multi-device sync. Frames live either in a shared cloud
+//! folder (Google Drive, OneDrive, iCloud Drive, Dropbox, Syncthing...) or in a
+//! vault hosted directly by one device over the LAN / Tailscale.
 //!
 //! Every device keeps a random 256-bit vault key that never enters the vault
 //! folder; the folder only holds `vault.json` (public vault id) and immutable
 //! encrypted frames under `shards/<device_id>/<frame_id>.wtf`. Frame layout:
 //! `"WTK1" | version:u8 | frame_id:[u8;16] | nonce:[u8;24] | len:u32le | ciphertext`,
 //! where the plaintext is zstd(JSON batch) sealed with XChaCha20-Poly1305 and
-//! AAD `vault_id|device_id|frame_id`. The pairing code carries vault id + key.
+//! AAD `vault_id|device_id|frame_id`. The pairing code carries vault id + key,
+//! plus the host's reachable URLs for direct sync.
 
 use crate::{Store, hex_encode, now_ms, random_bytes, report::DeviceInfo};
 use base64::Engine;
@@ -15,13 +17,17 @@ use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 const VAULT_FILE: &str = "vault.json";
 const SYNC_FILE: &str = "sync.json";
 const MAGIC: &[u8; 4] = b"WTK1";
 const CODE_PREFIX: &[u8; 4] = b"WTV1";
+const DIRECT_CODE_PREFIX: &[u8; 4] = b"WTV2";
 const FRAME_VERSION: u8 = 1;
 const HEADER_LEN: usize = 4 + 1 + 16 + 24 + 4;
 const BATCH: usize = 500;
@@ -30,13 +36,43 @@ const MAX_FRAME_JSON: u64 = 64 * 1024 * 1024;
 /// Ignore absurd vault histories rather than spin forever. Upgrade if a vault
 /// legitimately exceeds this many frames per device.
 const MAX_FILES_PER_DEVICE: usize = 20_000;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(900);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncRole {
+    /// Shared cloud folder: both sides read and write the same folder.
+    #[default]
+    Folder,
+    /// Direct sync: this device serves its vault folder over HTTP.
+    Host,
+    /// Direct sync: this device pushes to and pulls from the host.
+    Client,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncConfig {
+    /// Vault folder. For direct sync this is a private directory in the app data dir.
     pub folder: PathBuf,
     pub vault_id: String,
     /// Base64url (no padding) of the 32-byte vault key.
     pub key: String,
+    #[serde(default)]
+    pub role: SyncRole,
+    /// TCP port the host listens on. Zero for clients and folder mode.
+    #[serde(default)]
+    pub port: u16,
+    /// Host URLs a client tries in order (`http://ip:port`). Empty for hosts/folders.
+    #[serde(default)]
+    pub hub_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedCode {
+    vault_id: String,
+    key: String,
+    hub_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -172,36 +208,110 @@ fn decode_key(key_b64: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "vault key must be 32 bytes".to_string())
 }
 
-/// Pairing code = base64url("WTV1" || vault_id[16] || key[32]).
-pub fn connect_code(vault_id: &str, key_b64: &str) -> Result<String, String> {
-    let vid = decode_hex::<16>(vault_id)?;
-    let key = decode_key(key_b64)?;
-    let mut raw = Vec::with_capacity(52);
-    raw.extend_from_slice(CODE_PREFIX);
-    raw.extend_from_slice(&vid);
-    raw.extend_from_slice(&key);
+/// Folder mode: base64url("WTV1" || vault_id[16] || key[32]).
+/// Direct mode: base64url("WTV2" || vault_id[16] || key[32] || u16 n || n*(u16 len || url)).
+pub fn connect_code(cfg: &SyncConfig) -> Result<String, String> {
+    let vid = decode_hex::<16>(&cfg.vault_id)?;
+    let key = decode_key(&cfg.key)?;
+    let mut raw = Vec::with_capacity(56);
+    if cfg.role == SyncRole::Host && !cfg.hub_urls.is_empty() {
+        raw.extend_from_slice(DIRECT_CODE_PREFIX);
+        raw.extend_from_slice(&vid);
+        raw.extend_from_slice(&key);
+        let count =
+            u16::try_from(cfg.hub_urls.len()).map_err(|_| "too many addresses".to_string())?;
+        raw.extend_from_slice(&count.to_le_bytes());
+        for url in &cfg.hub_urls {
+            let bytes = url.as_bytes();
+            let len = u16::try_from(bytes.len()).map_err(|_| "address too long".to_string())?;
+            raw.extend_from_slice(&len.to_le_bytes());
+            raw.extend_from_slice(bytes);
+        }
+    } else {
+        raw.extend_from_slice(CODE_PREFIX);
+        raw.extend_from_slice(&vid);
+        raw.extend_from_slice(&key);
+    }
     Ok(URL_SAFE_NO_PAD.encode(raw))
 }
 
-fn parse_connect_code(code: &str) -> Result<(String, String), String> {
+fn parse_connect_code(code: &str) -> Result<ParsedCode, String> {
     let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     let raw = URL_SAFE_NO_PAD
         .decode(compact.as_bytes())
         .map_err(|_| "That pairing code is not valid.".to_string())?;
-    if raw.len() != 52 || &raw[..4] != CODE_PREFIX {
+    if raw.len() < 52 {
         return Err("That pairing code is not valid.".to_string());
     }
+    let direct = if &raw[..4] == DIRECT_CODE_PREFIX {
+        true
+    } else if &raw[..4] == CODE_PREFIX {
+        false
+    } else {
+        return Err("That pairing code is not valid.".to_string());
+    };
     let vault_id = hex_encode_fixed::<16>(&raw[4..20]);
     let key = URL_SAFE_NO_PAD.encode(&raw[20..52]);
-    Ok((vault_id, key))
+    let mut hub_urls = Vec::new();
+    if direct {
+        if raw.len() < 54 {
+            return Err("That pairing code is not valid.".to_string());
+        }
+        let count = u16::from_le_bytes([raw[52], raw[53]]) as usize;
+        let mut at = 54usize;
+        for _ in 0..count.min(8) {
+            if at + 2 > raw.len() {
+                return Err("That pairing code is cut off.".to_string());
+            }
+            let len = u16::from_le_bytes([raw[at], raw[at + 1]]) as usize;
+            at += 2;
+            if len == 0 || len > 200 || at + len > raw.len() {
+                return Err("That pairing code is not valid.".to_string());
+            }
+            let url = std::str::from_utf8(&raw[at..at + len])
+                .map_err(|_| "That pairing code is not valid.".to_string())?;
+            if !url.starts_with("http://") {
+                return Err("That pairing code is not valid.".to_string());
+            }
+            hub_urls.push(url.to_string());
+            at += len;
+        }
+        if hub_urls.is_empty() {
+            return Err("That pairing code has no host address.".to_string());
+        }
+    } else if raw.len() != 52 {
+        return Err("That pairing code is not valid.".to_string());
+    }
+    Ok(ParsedCode {
+        vault_id,
+        key,
+        hub_urls,
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Vault lifecycle
 // ---------------------------------------------------------------------------
 
-/// Creates a new vault in `folder` and returns its local config plus the pairing
-/// code for other devices. Fails if the folder already holds a vault.
+fn write_vault_meta(folder: &Path, vault_id: &str) -> Result<(), String> {
+    std::fs::create_dir_all(folder).map_err(|e| format!("create vault folder: {e}"))?;
+    let meta = VaultMeta {
+        format: "widetok-vault".to_string(),
+        version: 1,
+        vault_id: vault_id.to_string(),
+    };
+    let raw = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+    std::fs::write(folder.join(VAULT_FILE), raw).map_err(|e| format!("write vault: {e}"))
+}
+
+fn fresh_vault_keys() -> Result<(String, String), String> {
+    let vault_id = hex_encode_fixed::<16>(&random_bytes(16)?);
+    let key = URL_SAFE_NO_PAD.encode(&random_bytes(32)?);
+    Ok((vault_id, key))
+}
+
+/// Creates a new vault in a shared cloud folder and returns its local config
+/// plus the pairing code for other devices. Fails if the folder already holds a vault.
 pub fn create_vault(folder: &Path) -> Result<(SyncConfig, String), String> {
     let folder = expand_home(folder);
     if folder.join(VAULT_FILE).exists() {
@@ -210,34 +320,144 @@ pub fn create_vault(folder: &Path) -> Result<(SyncConfig, String), String> {
                 .to_string(),
         );
     }
-    std::fs::create_dir_all(&folder).map_err(|e| format!("create vault folder: {e}"))?;
-    let vault_id = hex_encode_fixed::<16>(&random_bytes(16)?);
-    let key = URL_SAFE_NO_PAD.encode(&random_bytes(32)?);
-    let meta = VaultMeta {
-        format: "widetok-vault".to_string(),
-        version: 1,
-        vault_id: vault_id.clone(),
-    };
-    let raw = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
-    std::fs::write(folder.join(VAULT_FILE), raw).map_err(|e| format!("write vault: {e}"))?;
+    let (vault_id, key) = fresh_vault_keys()?;
+    write_vault_meta(&folder, &vault_id)?;
     let cfg = SyncConfig {
         folder,
         vault_id,
         key,
+        role: SyncRole::Folder,
+        port: 0,
+        hub_urls: Vec::new(),
     };
-    let code = connect_code(&cfg.vault_id, &cfg.key)?;
+    let code = connect_code(&cfg)?;
     Ok((cfg, code))
 }
 
-/// Joins an existing vault folder using a pairing code from another device.
+/// Joins an existing cloud-folder vault using a pairing code from another device.
 pub fn join_vault(folder: &Path, code: &str) -> Result<SyncConfig, String> {
     let folder = expand_home(folder);
-    let (vault_id, key) = parse_connect_code(code)?;
-    verify_vault_meta(&folder, &vault_id)?;
+    let parsed = parse_connect_code(code)?;
+    if !parsed.hub_urls.is_empty() {
+        return Err("That is a direct-sync code. Use Join host instead.".to_string());
+    }
+    verify_vault_meta(&folder, &parsed.vault_id)?;
     Ok(SyncConfig {
+        folder,
+        vault_id: parsed.vault_id,
+        key: parsed.key,
+        role: SyncRole::Folder,
+        port: 0,
+        hub_urls: Vec::new(),
+    })
+}
+
+fn local_vault_dir(root: &Path, vault_id: &str) -> PathBuf {
+    root.join(vault_id)
+}
+
+/// Private local directory for direct-sync vaults (never inside a cloud drive).
+pub fn direct_vault_dir(vault_id: &str) -> PathBuf {
+    local_vault_dir(&crate::data_dir().join("vaults"), vault_id)
+}
+
+/// Local IPv4 addresses other devices can reach: Tailscale (100.64.0.0/10) first,
+/// then the LAN address, skipping virtual adapters where possible.
+fn local_hub_urls(port: u16) -> Vec<String> {
+    let mut tailscale = Vec::new();
+    let mut lan = Vec::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            let if_addrs::IfAddr::V4(v4) = iface.addr else {
+                continue;
+            };
+            let ip = v4.ip;
+            if ip.is_loopback() || ip.is_link_local() {
+                continue;
+            }
+            let oct = ip.octets();
+            let url = format!("http://{ip}:{port}");
+            if oct[0] == 100 && (64..=127).contains(&oct[1]) {
+                tailscale.push(url);
+            } else if ip.is_private() {
+                lan.push(url);
+            }
+        }
+    }
+    if lan.is_empty() && tailscale.is_empty() {
+        // No interface list: ask the routing table for the outbound address.
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+            && sock.connect("8.8.8.8:80").is_ok()
+            && let Ok(addr) = sock.local_addr()
+            && let std::net::IpAddr::V4(ip) = addr.ip()
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
+        {
+            lan.push(format!("http://{ip}:{port}"));
+        }
+    }
+    tailscale.sort();
+    lan.sort();
+    tailscale.extend(lan);
+    tailscale.dedup();
+    tailscale
+}
+
+fn pick_free_port() -> Result<u16, String> {
+    let listener = TcpListener::bind(("0.0.0.0", 0)).map_err(|e| format!("pick sync port: {e}"))?;
+    listener
+        .local_addr()
+        .map(|a| a.port())
+        .map_err(|e| format!("pick sync port: {e}"))
+}
+
+/// Starts a direct-sync vault hosted by this computer. The vault data stays in
+/// the app data directory; other devices reach it over the LAN or Tailscale.
+pub fn create_direct_vault() -> Result<(SyncConfig, String), String> {
+    create_direct_vault_in(&crate::data_dir().join("vaults"))
+}
+
+fn create_direct_vault_in(root: &Path) -> Result<(SyncConfig, String), String> {
+    let (vault_id, key) = fresh_vault_keys()?;
+    let folder = local_vault_dir(root, &vault_id);
+    write_vault_meta(&folder, &vault_id)?;
+    let port = pick_free_port()?;
+    let mut hub_urls = local_hub_urls(port);
+    if hub_urls.is_empty() {
+        hub_urls.push(format!("http://127.0.0.1:{port}"));
+    }
+    let cfg = SyncConfig {
         folder,
         vault_id,
         key,
+        role: SyncRole::Host,
+        port,
+        hub_urls,
+    };
+    let code = connect_code(&cfg)?;
+    Ok((cfg, code))
+}
+
+/// Joins a direct-sync vault hosted by another computer. The pairing code
+/// carries the host's LAN/Tailscale URLs.
+pub fn join_direct_vault(code: &str) -> Result<SyncConfig, String> {
+    join_direct_vault_in(&crate::data_dir().join("vaults"), code)
+}
+
+fn join_direct_vault_in(root: &Path, code: &str) -> Result<SyncConfig, String> {
+    let parsed = parse_connect_code(code)?;
+    if parsed.hub_urls.is_empty() {
+        return Err("That pairing code is for a cloud folder, not a direct host.".to_string());
+    }
+    let folder = local_vault_dir(root, &parsed.vault_id);
+    write_vault_meta(&folder, &parsed.vault_id)?;
+    Ok(SyncConfig {
+        folder,
+        vault_id: parsed.vault_id,
+        key: parsed.key,
+        role: SyncRole::Client,
+        port: 0,
+        hub_urls: parsed.hub_urls,
     })
 }
 
@@ -373,16 +593,435 @@ fn zstd_decompress_limited(blob: &[u8]) -> Result<Vec<u8>, String> {
 // Exchange
 // ---------------------------------------------------------------------------
 
-/// Exports this device's unexported records as new frames, then imports every
-/// other device's frames from the shared folder into the local store.
+/// Exports this device's unexported records as new frames, exchanges frames with
+/// the vault, then imports every other device's frames into the local store.
 pub fn sync_store(store: &mut Store, cfg: &SyncConfig) -> Result<SyncOutcome, String> {
     decode_key(&cfg.key)?;
     verify_vault_meta(&cfg.folder, &cfg.vault_id)?;
     let mut out = SyncOutcome::default();
-    export_pending(store, cfg, &mut out)?;
-    import_available(store, cfg, &mut out)?;
+    match cfg.role {
+        SyncRole::Folder => {
+            export_pending(store, cfg, &mut out)?;
+            import_available(store, cfg, &mut out)?;
+        }
+        SyncRole::Host => {
+            ensure_hub(cfg)?;
+            export_pending(store, cfg, &mut out)?;
+            import_available(store, cfg, &mut out)?;
+        }
+        SyncRole::Client => {
+            export_pending(store, cfg, &mut out)?;
+            let hub = reachable_hub(cfg)?;
+            let own = store.device_id().to_string();
+            upload_local_frames(cfg, &hub, &own)?;
+            pull_remote_frames(store, cfg, &hub, &own, &mut out)?;
+            import_available(store, cfg, &mut out)?;
+        }
+    }
     out.devices = store.remote_device_count();
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Direct sync: tiny HTTP exchange on the local network / Tailscale
+// ---------------------------------------------------------------------------
+
+const HUB_PREFIX: &str = "/wt/v1/";
+
+static HUBS: OnceLock<Mutex<Vec<(u16, PathBuf)>>> = OnceLock::new();
+
+/// Starts the direct-sync HTTP listener for a host config. Idempotent per port+folder.
+pub fn ensure_hub(cfg: &SyncConfig) -> Result<(), String> {
+    if cfg.role != SyncRole::Host {
+        return Ok(());
+    }
+    let hubs = HUBS.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let guard = hubs
+            .lock()
+            .map_err(|_| "sync hub state poisoned".to_string())?;
+        if guard
+            .iter()
+            .any(|(port, folder)| *port == cfg.port && *folder == cfg.folder)
+        {
+            return Ok(());
+        }
+    }
+    let listener = TcpListener::bind(("0.0.0.0", cfg.port))
+        .map_err(|e| format!("start direct sync on port {}: {e}", cfg.port))?;
+    let folder = cfg.folder.clone();
+    let vault_id = cfg.vault_id.clone();
+    std::thread::Builder::new()
+        .name("widetok-sync-hub".to_string())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let folder = folder.clone();
+                let vault_id = vault_id.clone();
+                let _ = std::thread::spawn(move || {
+                    let _ = handle_hub_conn(stream, &folder, &vault_id);
+                });
+            }
+        })
+        .map_err(|e| format!("start sync hub thread: {e}"))?;
+    hubs.lock()
+        .map_err(|_| "sync hub state poisoned".to_string())?
+        .push((cfg.port, cfg.folder.clone()));
+    Ok(())
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn respond(stream: &mut TcpStream, status: u16, reason: &str, body: &[u8]) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn parse_shard_path(rest: &str) -> Option<(String, String)> {
+    let (device, frame) = rest.split_once('/')?;
+    decode_hex::<16>(device).ok()?;
+    decode_hex::<16>(frame).ok()?;
+    if frame.len() != 32 || device.len() != 32 {
+        return None;
+    }
+    Some((device.to_string(), frame.to_string()))
+}
+
+fn list_frames(folder: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(shards) = std::fs::read_dir(folder.join("shards")) else {
+        return out;
+    };
+    for dir in shards.flatten() {
+        let Some(device) = dir.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if decode_hex::<16>(&device).is_err() || !dir.path().is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(dir.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let Some(name) = file.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(frame) = name.strip_suffix(".wtf") else {
+                continue;
+            };
+            if frame.starts_with('.') || decode_hex::<16>(frame).is_err() {
+                continue;
+            }
+            out.push((device.clone(), frame.to_string()));
+            if out.len() >= MAX_FILES_PER_DEVICE * 16 {
+                return out;
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn write_frame_file(folder: &Path, device: &str, frame: &str, blob: &[u8]) -> Result<(), String> {
+    let dir = folder.join("shards").join(device);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create shard dir: {e}"))?;
+    let name = format!("{frame}.wtf");
+    let path = dir.join(&name);
+    if path.exists() {
+        return Ok(());
+    }
+    let tmp = dir.join(format!(".{name}.tmp"));
+    std::fs::write(&tmp, blob).map_err(|e| format!("write frame: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("publish frame: {e}"))
+}
+
+fn handle_hub_conn(mut stream: TcpStream, folder: &Path, vault_id: &str) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 16 * 1024 {
+            return respond(&mut stream, 431, "Request Header Fields Too Large", b"");
+        }
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let mut parts = lines.next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((key, value)) = line.split_once(':')
+            && key.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().unwrap_or(usize::MAX);
+        }
+    }
+    if content_length > MAX_FRAME_BYTES as usize {
+        return respond(&mut stream, 413, "Payload Too Large", b"");
+    }
+    let body_start = head_end + 4;
+    let mut body = buf[body_start..].to_vec();
+    body.truncate(content_length.min(body.len()));
+    while body.len() < content_length {
+        let want = (content_length - body.len()).min(chunk.len());
+        let n = stream.read(&mut chunk[..want])?;
+        if n == 0 {
+            return respond(&mut stream, 400, "Bad Request", b"");
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    let vault_ok = query
+        .split('&')
+        .any(|kv| kv.strip_prefix("vault=") == Some(vault_id));
+    if !vault_ok {
+        return respond(&mut stream, 404, "Not Found", b"");
+    }
+    let Some(rest) = path.strip_prefix(HUB_PREFIX) else {
+        return respond(&mut stream, 404, "Not Found", b"");
+    };
+    match (method.as_str(), rest) {
+        ("GET", "health") => respond(&mut stream, 200, "OK", b"ok"),
+        ("GET", "list") => {
+            let frames = list_frames(folder);
+            let json = serde_json::to_vec(&frames).unwrap_or_else(|_| b"[]".to_vec());
+            respond(&mut stream, 200, "OK", &json)
+        }
+        ("GET", p) if p.starts_with("frame/") => {
+            let Some((device, frame)) = parse_shard_path(&p["frame/".len()..]) else {
+                return respond(&mut stream, 400, "Bad Request", b"");
+            };
+            let path = folder
+                .join("shards")
+                .join(&device)
+                .join(format!("{frame}.wtf"));
+            match std::fs::read(&path) {
+                Ok(blob) => respond(&mut stream, 200, "OK", &blob),
+                Err(_) => respond(&mut stream, 404, "Not Found", b""),
+            }
+        }
+        ("POST", p) if p.starts_with("frame/") => {
+            let Some((device, frame)) = parse_shard_path(&p["frame/".len()..]) else {
+                return respond(&mut stream, 400, "Bad Request", b"");
+            };
+            if body.len() < HEADER_LEN + 16 || &body[..4] != MAGIC {
+                return respond(&mut stream, 400, "Bad Request", b"");
+            }
+            match write_frame_file(folder, &device, &frame, &body) {
+                Ok(()) => respond(&mut stream, 200, "OK", b"ok"),
+                Err(_) => respond(&mut stream, 500, "Internal Server Error", b""),
+            }
+        }
+        _ => respond(&mut stream, 404, "Not Found", b""),
+    }
+}
+
+struct HubResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+fn hub_request(base: &str, method: &str, path: &str, body: &[u8]) -> Result<HubResponse, String> {
+    use std::net::ToSocketAddrs;
+    let host_port = base
+        .strip_prefix("http://")
+        .ok_or_else(|| "host address must start with http://".to_string())?
+        .trim_end_matches('/');
+    if host_port.is_empty() {
+        return Err("host address is empty".to_string());
+    }
+    let addrs: Vec<_> = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {host_port}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("resolve {host_port}: no addresses"));
+    }
+    let mut last_err = String::new();
+    for addr in addrs {
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
+            last_err = format!("connect {addr} failed");
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        if stream.write_all(head.as_bytes()).is_err()
+            || stream.write_all(body).is_err()
+            || stream.flush().is_err()
+        {
+            last_err = format!("send to {addr} failed");
+            continue;
+        }
+        let mut raw = Vec::new();
+        if stream
+            .take(MAX_FRAME_BYTES + 1_048_576)
+            .read_to_end(&mut raw)
+            .is_err()
+        {
+            last_err = format!("read from {addr} failed");
+            continue;
+        }
+        let Some(split) = find_subslice(&raw, b"\r\n\r\n") else {
+            last_err = format!("bad response from {addr}");
+            continue;
+        };
+        let head = String::from_utf8_lossy(&raw[..split]);
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(|| "bad response status".to_string())?;
+        return Ok(HubResponse {
+            status,
+            body: raw[split + 4..].to_vec(),
+        });
+    }
+    Err(last_err)
+}
+
+fn vault_query(cfg: &SyncConfig) -> String {
+    format!("vault={}", cfg.vault_id)
+}
+
+fn reachable_hub(cfg: &SyncConfig) -> Result<String, String> {
+    let mut tried = Vec::new();
+    for url in &cfg.hub_urls {
+        let path = format!("{HUB_PREFIX}health?{}", vault_query(cfg));
+        match hub_request(url, "GET", &path, &[]) {
+            Ok(resp) if resp.status == 200 => return Ok(url.clone()),
+            Ok(resp) => tried.push(format!("{url} ({})", resp.status)),
+            Err(e) => tried.push(format!("{url} ({e})")),
+        }
+    }
+    let list = if tried.is_empty() {
+        "no address in the pairing code".to_string()
+    } else {
+        tried.join(", ")
+    };
+    Err(format!(
+        "Can't reach the host computer. Make sure it is on and Widetok is open, and both computers are on the same Wi-Fi or signed in to Tailscale. Tried: {list}"
+    ))
+}
+
+fn upload_local_frames(cfg: &SyncConfig, hub: &str, own: &str) -> Result<(), String> {
+    let dir = cfg.folder.join("shards").join(own);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(());
+    };
+    let mut frames: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.starts_with('.') && n.ends_with(".wtf"))
+        })
+        .collect();
+    frames.sort();
+    for (seen, path) in frames.into_iter().enumerate() {
+        if seen >= MAX_FILES_PER_DEVICE {
+            break;
+        }
+        let Some(frame) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if decode_hex::<16>(&frame).is_err() {
+            continue;
+        }
+        let meta = std::fs::metadata(&path).map_err(|e| format!("stat frame: {e}"))?;
+        if meta.len() > MAX_FRAME_BYTES {
+            continue;
+        }
+        let blob = std::fs::read(&path).map_err(|e| format!("read frame: {e}"))?;
+        let req = format!("{HUB_PREFIX}frame/{own}/{frame}?{}", vault_query(cfg));
+        let resp = hub_request(hub, "POST", &req, &blob)?;
+        if resp.status != 200 {
+            return Err(format!("host rejected frame upload ({})", resp.status));
+        }
+    }
+    Ok(())
+}
+
+fn pull_remote_frames(
+    store: &Store,
+    cfg: &SyncConfig,
+    hub: &str,
+    own: &str,
+    out: &mut SyncOutcome,
+) -> Result<(), String> {
+    let path = format!("{HUB_PREFIX}list?{}", vault_query(cfg));
+    let resp = hub_request(hub, "GET", &path, &[])?;
+    if resp.status != 200 {
+        return Err(format!("host refused frame list ({})", resp.status));
+    }
+    let frames: Vec<(String, String)> = serde_json::from_slice(&resp.body)
+        .map_err(|_| "host sent an invalid frame list".to_string())?;
+    let mut per_device = std::collections::HashMap::<String, usize>::new();
+    for (device, frame) in frames {
+        if device == own || decode_hex::<16>(&device).is_err() || decode_hex::<16>(&frame).is_err()
+        {
+            continue;
+        }
+        let count = per_device.entry(device.clone()).or_insert(0);
+        if *count >= MAX_FILES_PER_DEVICE {
+            continue;
+        }
+        let path = format!("{HUB_PREFIX}frame/{device}/{frame}?{}", vault_query(cfg));
+        let target = cfg
+            .folder
+            .join("shards")
+            .join(&device)
+            .join(format!("{frame}.wtf"));
+        if target.exists() {
+            continue;
+        }
+        if store.frame_imported(&frame).unwrap_or(false) {
+            continue;
+        }
+        *count += 1;
+        match hub_request(hub, "GET", &path, &[]) {
+            Ok(r) if r.status == 200 => {
+                if r.body.len() as u64 > MAX_FRAME_BYTES
+                    || r.body.len() < HEADER_LEN + 16
+                    || &r.body[..4] != MAGIC
+                {
+                    push_error(out, format!("{device}/{frame}: bad frame from host"));
+                    continue;
+                }
+                if let Err(e) = write_frame_file(&cfg.folder, &device, &frame, &r.body) {
+                    push_error(out, format!("{device}/{frame}: {e}"));
+                }
+            }
+            Ok(r) => push_error(out, format!("{device}/{frame}: host returned {}", r.status)),
+            Err(e) => push_error(out, format!("{device}/{frame}: {e}")),
+        }
+    }
+    Ok(())
 }
 
 fn export_pending(
@@ -857,14 +1496,91 @@ mod tests {
     fn pairing_code_roundtrip_and_rejects_garbage() {
         let (cfg, code) = create_vault(&temp_dir("vault").join("WidetokVault")).unwrap();
         assert!(code.len() >= 64);
-        let (vid, key) = parse_connect_code(&code).unwrap();
-        assert_eq!(vid, cfg.vault_id);
-        assert_eq!(key, cfg.key);
+        let parsed = parse_connect_code(&code).unwrap();
+        assert_eq!(parsed.vault_id, cfg.vault_id);
+        assert_eq!(parsed.key, cfg.key);
+        assert!(parsed.hub_urls.is_empty());
         let joined = join_vault(&cfg.folder, &code).unwrap();
         assert_eq!(joined.vault_id, cfg.vault_id);
+        assert_eq!(joined.role, SyncRole::Folder);
         assert!(parse_connect_code("not-a-code").is_err());
         // A second vault in the same folder is refused.
         assert!(create_vault(&cfg.folder).is_err());
+    }
+
+    #[test]
+    fn direct_sync_exchanges_frames_over_local_http() {
+        let root = temp_dir("direct");
+        let (host, code) = create_direct_vault_in(&root.join("host-vaults")).unwrap();
+        assert_eq!(host.role, SyncRole::Host);
+        assert!(!host.hub_urls.is_empty());
+        let parsed = parse_connect_code(&code).unwrap();
+        assert_eq!(parsed.hub_urls, host.hub_urls);
+        // Folder-only join must refuse a direct code, and vice versa.
+        let _ = parsed;
+        assert!(join_vault(&root.join("nope"), &code).is_err());
+
+        let client_join = join_direct_vault_in(&root.join("client-vaults"), &code).unwrap();
+        assert_eq!(client_join.role, SyncRole::Client);
+        assert_eq!(client_join.vault_id, host.vault_id);
+        assert_eq!(client_join.key, host.key);
+        // Same box test: talk to the listener on loopback.
+        let mut client = client_join.clone();
+        client.hub_urls = vec![format!("http://127.0.0.1:{}", host.port)];
+
+        let mut a = Store::open(&root.join("host.db")).unwrap();
+        let mut b = Store::open(&root.join("client.db")).unwrap();
+        let pricing = Pricing::bundled();
+        let now = now_ms();
+        a.apply_records("codex", &[rec("h1", now - 1_000, 1_000)], &pricing)
+            .unwrap();
+        let out_a = sync_store(&mut a, &host).unwrap();
+        assert_eq!(out_a.exported_records, 1);
+        assert!(out_a.errors.is_empty());
+
+        b.apply_records("codex", &[rec("c1", now - 500, 2_000)], &pricing)
+            .unwrap();
+        let out_b = sync_store(&mut b, &client).unwrap();
+        assert_eq!(out_b.imported_records, 1);
+        assert!(out_b.errors.is_empty(), "{:?}", out_b.errors);
+
+        // Host picks up the client's pushed frame on its next sync.
+        let out_a2 = sync_store(&mut a, &host).unwrap();
+        assert_eq!(out_a2.imported_records, 1);
+        assert_eq!(out_a2.exported_records, 0);
+
+        for store in [&a, &b] {
+            let r = store
+                .report_query(&Query {
+                    days: 30,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(r.totals.tokens, 3_020);
+            assert_eq!(r.devices.len(), 2);
+        }
+        // Re-syncing both sides is a no-op.
+        let out_b2 = sync_store(&mut b, &client).unwrap();
+        assert_eq!(out_b2.imported_records + out_b2.exported_records, 0);
+        let out_a3 = sync_store(&mut a, &host).unwrap();
+        assert_eq!(out_a3.imported_records + out_a3.exported_records, 0);
+        assert!(join_direct_vault_in(&root.join("x"), "WTV1bad").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_client_reports_clear_error_when_host_is_offline() {
+        let root = temp_dir("offline");
+        let (host, code) = create_direct_vault_in(&root.join("host-vaults")).unwrap();
+        let mut client = join_direct_vault_in(&root.join("client-vaults"), &code).unwrap();
+        // Reserve and release a port so nothing is listening there.
+        let dead = pick_free_port().unwrap();
+        assert_ne!(dead, host.port);
+        client.hub_urls = vec![format!("http://127.0.0.1:{dead}")];
+        let mut b = Store::open(&root.join("client.db")).unwrap();
+        let err = sync_store(&mut b, &client).unwrap_err();
+        assert!(err.contains("Can't reach the host computer"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -989,6 +1705,9 @@ mod tests {
             folder: folder.clone(),
             vault_id: cfg_a.vault_id.clone(),
             key: cfg_other.key.clone(),
+            role: SyncRole::Folder,
+            port: 0,
+            hub_urls: Vec::new(),
         };
         let out = sync_store(&mut thief, &bad).unwrap();
         assert_eq!(out.imported_records, 0);

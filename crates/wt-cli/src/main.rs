@@ -138,10 +138,12 @@ enum SyncCmd {
         #[arg(long)]
         folder: PathBuf,
     },
-    /// Join a vault using the folder path and the pairing code from another device
+    /// Host a direct-sync vault on this computer (LAN / Tailscale) and print its pairing code
+    Host,
+    /// Join a vault: direct sync with just --code, or cloud folder with --folder and --code
     Join {
         #[arg(long)]
-        folder: PathBuf,
+        folder: Option<PathBuf>,
         #[arg(long)]
         code: String,
     },
@@ -378,8 +380,23 @@ fn main() -> Result<()> {
                     sync::sync_store(&mut store, &cfg).map_err(|e| anyhow::anyhow!("sync: {e}"))?;
                 print_sync(&cfg, &out, Some(&code));
             }
+            SyncCmd::Host => {
+                let (cfg, code) = sync::create_direct_vault().map_err(anyhow::Error::msg)?;
+                sync::save_config(&cfg).map_err(anyhow::Error::msg)?;
+                let mut store = Store::open(&db).msg()?;
+                store.reset_sync().msg()?;
+                let out =
+                    sync::sync_store(&mut store, &cfg).map_err(|e| anyhow::anyhow!("sync: {e}"))?;
+                print_sync(&cfg, &out, Some(&code));
+                println!(
+                    "note: keep the Widetok desktop app open on this computer to serve the vault"
+                );
+            }
             SyncCmd::Join { folder, code } => {
-                let cfg = sync::join_vault(&folder, &code).map_err(anyhow::Error::msg)?;
+                let cfg = match folder {
+                    Some(folder) => sync::join_vault(&folder, &code).map_err(anyhow::Error::msg)?,
+                    None => sync::join_direct_vault(&code).map_err(anyhow::Error::msg)?,
+                };
                 sync::save_config(&cfg).map_err(anyhow::Error::msg)?;
                 let mut store = Store::open(&db).msg()?;
                 store.reset_sync().msg()?;
