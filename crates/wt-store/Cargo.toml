@@ -18,3 +18,4 @@ base64 = { workspace = true }
 getrandom = { workspace = true }
 hostname = { workspace = true }
 if-addrs = { workspace = true }
+ureq = { workspace = true }

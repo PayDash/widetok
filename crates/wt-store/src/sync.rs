@@ -1,6 +1,8 @@
-//! End-to-end encrypted multi-device sync. Frames live either in a shared cloud
-//! folder (Google Drive, OneDrive, iCloud Drive, Dropbox, Syncthing...) or in a
-//! vault hosted directly by one device over the LAN / Tailscale.
+//! End-to-end encrypted multi-device sync. Frames live in a shared cloud folder
+//! (Google Drive, OneDrive, iCloud Drive, Dropbox, Syncthing...), in a vault
+//! hosted directly by one device over the LAN / Tailscale, or in a private
+//! Telegram channel through a user-owned bot (a pinned manifest document lists
+//! the encrypted frames stored as documents).
 //!
 //! Every device keeps a random 256-bit vault key that never enters the vault
 //! folder; the folder only holds `vault.json` (public vault id) and immutable
@@ -28,6 +30,12 @@ const SYNC_FILE: &str = "sync.json";
 const MAGIC: &[u8; 4] = b"WTK1";
 const CODE_PREFIX: &[u8; 4] = b"WTV1";
 const DIRECT_CODE_PREFIX: &[u8; 4] = b"WTV2";
+const TELEGRAM_CODE_PREFIX: &[u8; 4] = b"WTV3";
+const TELEGRAM_API: &str = "https://api.telegram.org";
+const TG_MANIFEST_FORMAT: &str = "widetok-telegram-manifest";
+const TG_MANIFEST_CAPTION: &str = "Widetok sync manifest";
+const TG_TIMEOUT: Duration = Duration::from_secs(30);
+const TG_MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 const FRAME_VERSION: u8 = 1;
 const HEADER_LEN: usize = 4 + 1 + 16 + 24 + 4;
 const BATCH: usize = 500;
@@ -49,6 +57,8 @@ pub enum SyncRole {
     Host,
     /// Direct sync: this device pushes to and pulls from the host.
     Client,
+    /// Telegram sync: encrypted frames are documents in a private channel.
+    Telegram,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +76,18 @@ pub struct SyncConfig {
     /// Host URLs a client tries in order (`http://ip:port`). Empty for hosts/folders.
     #[serde(default)]
     pub hub_urls: Vec<String>,
+    /// Telegram bot token from @BotFather. Only set for Telegram sync.
+    #[serde(default)]
+    pub telegram_token: String,
+    /// Telegram channel/chat id (for example `-100...` or `@channel`).
+    #[serde(default)]
+    pub telegram_chat: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TelegramCreds {
+    token: String,
+    chat: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +95,7 @@ struct ParsedCode {
     vault_id: String,
     key: String,
     hub_urls: Vec<String>,
+    telegram: Option<TelegramCreds>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -208,12 +231,38 @@ fn decode_key(key_b64: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "vault key must be 32 bytes".to_string())
 }
 
+fn push_len_str(raw: &mut Vec<u8>, s: &str, max: usize) -> Result<(), String> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > max {
+        return Err("value is empty or too long".to_string());
+    }
+    raw.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    raw.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn take_len_str<'a>(raw: &'a [u8], at: &mut usize, max: usize) -> Result<&'a str, String> {
+    if *at + 2 > raw.len() {
+        return Err("That pairing code is cut off.".to_string());
+    }
+    let len = u16::from_le_bytes([raw[*at], raw[*at + 1]]) as usize;
+    *at += 2;
+    if len == 0 || len > max || *at + len > raw.len() {
+        return Err("That pairing code is not valid.".to_string());
+    }
+    let s = std::str::from_utf8(&raw[*at..*at + len])
+        .map_err(|_| "That pairing code is not valid.".to_string())?;
+    *at += len;
+    Ok(s)
+}
+
 /// Folder mode: base64url("WTV1" || vault_id[16] || key[32]).
 /// Direct mode: base64url("WTV2" || vault_id[16] || key[32] || u16 n || n*(u16 len || url)).
+/// Telegram mode: base64url("WTV3" || vault_id[16] || key[32] || u16 len || chat || u16 len || token).
 pub fn connect_code(cfg: &SyncConfig) -> Result<String, String> {
     let vid = decode_hex::<16>(&cfg.vault_id)?;
     let key = decode_key(&cfg.key)?;
-    let mut raw = Vec::with_capacity(56);
+    let mut raw = Vec::with_capacity(64);
     if cfg.role == SyncRole::Host && !cfg.hub_urls.is_empty() {
         raw.extend_from_slice(DIRECT_CODE_PREFIX);
         raw.extend_from_slice(&vid);
@@ -222,11 +271,17 @@ pub fn connect_code(cfg: &SyncConfig) -> Result<String, String> {
             u16::try_from(cfg.hub_urls.len()).map_err(|_| "too many addresses".to_string())?;
         raw.extend_from_slice(&count.to_le_bytes());
         for url in &cfg.hub_urls {
-            let bytes = url.as_bytes();
-            let len = u16::try_from(bytes.len()).map_err(|_| "address too long".to_string())?;
-            raw.extend_from_slice(&len.to_le_bytes());
-            raw.extend_from_slice(bytes);
+            push_len_str(&mut raw, url, 200)?;
         }
+    } else if cfg.role == SyncRole::Telegram
+        && !cfg.telegram_token.trim().is_empty()
+        && !cfg.telegram_chat.trim().is_empty()
+    {
+        raw.extend_from_slice(TELEGRAM_CODE_PREFIX);
+        raw.extend_from_slice(&vid);
+        raw.extend_from_slice(&key);
+        push_len_str(&mut raw, cfg.telegram_chat.trim(), 200)?;
+        push_len_str(&mut raw, cfg.telegram_token.trim(), 200)?;
     } else {
         raw.extend_from_slice(CODE_PREFIX);
         raw.extend_from_slice(&vid);
@@ -243,49 +298,57 @@ fn parse_connect_code(code: &str) -> Result<ParsedCode, String> {
     if raw.len() < 52 {
         return Err("That pairing code is not valid.".to_string());
     }
-    let direct = if &raw[..4] == DIRECT_CODE_PREFIX {
-        true
-    } else if &raw[..4] == CODE_PREFIX {
-        false
-    } else {
-        return Err("That pairing code is not valid.".to_string());
+    let kind = match &raw[..4] {
+        p if p == DIRECT_CODE_PREFIX => SyncRole::Client,
+        p if p == TELEGRAM_CODE_PREFIX => SyncRole::Telegram,
+        p if p == CODE_PREFIX => SyncRole::Folder,
+        _ => return Err("That pairing code is not valid.".to_string()),
     };
     let vault_id = hex_encode_fixed::<16>(&raw[4..20]);
     let key = URL_SAFE_NO_PAD.encode(&raw[20..52]);
     let mut hub_urls = Vec::new();
-    if direct {
-        if raw.len() < 54 {
-            return Err("That pairing code is not valid.".to_string());
-        }
-        let count = u16::from_le_bytes([raw[52], raw[53]]) as usize;
-        let mut at = 54usize;
-        for _ in 0..count.min(8) {
-            if at + 2 > raw.len() {
-                return Err("That pairing code is cut off.".to_string());
-            }
-            let len = u16::from_le_bytes([raw[at], raw[at + 1]]) as usize;
-            at += 2;
-            if len == 0 || len > 200 || at + len > raw.len() {
+    let mut telegram = None;
+    match kind {
+        SyncRole::Client => {
+            if raw.len() < 54 {
                 return Err("That pairing code is not valid.".to_string());
             }
-            let url = std::str::from_utf8(&raw[at..at + len])
-                .map_err(|_| "That pairing code is not valid.".to_string())?;
-            if !url.starts_with("http://") {
+            let count = u16::from_le_bytes([raw[52], raw[53]]) as usize;
+            let mut at = 54usize;
+            for _ in 0..count.min(8) {
+                let url = take_len_str(&raw, &mut at, 200)?;
+                if !url.starts_with("http://") {
+                    return Err("That pairing code is not valid.".to_string());
+                }
+                hub_urls.push(url.to_string());
+            }
+            if at != raw.len() {
                 return Err("That pairing code is not valid.".to_string());
             }
-            hub_urls.push(url.to_string());
-            at += len;
+            if hub_urls.is_empty() {
+                return Err("That pairing code has no host address.".to_string());
+            }
         }
-        if hub_urls.is_empty() {
-            return Err("That pairing code has no host address.".to_string());
+        SyncRole::Telegram => {
+            let mut at = 52usize;
+            let chat = take_len_str(&raw, &mut at, 200)?.to_string();
+            let token = take_len_str(&raw, &mut at, 200)?.to_string();
+            if at != raw.len() || !token.contains(':') {
+                return Err("That pairing code is not valid.".to_string());
+            }
+            telegram = Some(TelegramCreds { token, chat });
         }
-    } else if raw.len() != 52 {
-        return Err("That pairing code is not valid.".to_string());
+        _ => {
+            if raw.len() != 52 {
+                return Err("That pairing code is not valid.".to_string());
+            }
+        }
     }
     Ok(ParsedCode {
         vault_id,
         key,
         hub_urls,
+        telegram,
     })
 }
 
@@ -329,6 +392,8 @@ pub fn create_vault(folder: &Path) -> Result<(SyncConfig, String), String> {
         role: SyncRole::Folder,
         port: 0,
         hub_urls: Vec::new(),
+        telegram_token: String::new(),
+        telegram_chat: String::new(),
     };
     let code = connect_code(&cfg)?;
     Ok((cfg, code))
@@ -338,8 +403,11 @@ pub fn create_vault(folder: &Path) -> Result<(SyncConfig, String), String> {
 pub fn join_vault(folder: &Path, code: &str) -> Result<SyncConfig, String> {
     let folder = expand_home(folder);
     let parsed = parse_connect_code(code)?;
-    if !parsed.hub_urls.is_empty() {
-        return Err("That is a direct-sync code. Use Join host instead.".to_string());
+    if !parsed.hub_urls.is_empty() || parsed.telegram.is_some() {
+        return Err(
+            "That pairing code is for direct sync, not a cloud folder. Use the matching Join option."
+                .to_string(),
+        );
     }
     verify_vault_meta(&folder, &parsed.vault_id)?;
     Ok(SyncConfig {
@@ -349,6 +417,8 @@ pub fn join_vault(folder: &Path, code: &str) -> Result<SyncConfig, String> {
         role: SyncRole::Folder,
         port: 0,
         hub_urls: Vec::new(),
+        telegram_token: String::new(),
+        telegram_chat: String::new(),
     })
 }
 
@@ -433,6 +503,8 @@ fn create_direct_vault_in(root: &Path) -> Result<(SyncConfig, String), String> {
         role: SyncRole::Host,
         port,
         hub_urls,
+        telegram_token: String::new(),
+        telegram_chat: String::new(),
     };
     let code = connect_code(&cfg)?;
     Ok((cfg, code))
@@ -447,7 +519,7 @@ pub fn join_direct_vault(code: &str) -> Result<SyncConfig, String> {
 fn join_direct_vault_in(root: &Path, code: &str) -> Result<SyncConfig, String> {
     let parsed = parse_connect_code(code)?;
     if parsed.hub_urls.is_empty() {
-        return Err("That pairing code is for a cloud folder, not a direct host.".to_string());
+        return Err("That pairing code is not for a direct host.".to_string());
     }
     let folder = local_vault_dir(root, &parsed.vault_id);
     write_vault_meta(&folder, &parsed.vault_id)?;
@@ -458,7 +530,96 @@ fn join_direct_vault_in(root: &Path, code: &str) -> Result<SyncConfig, String> {
         role: SyncRole::Client,
         port: 0,
         hub_urls: parsed.hub_urls,
+        telegram_token: String::new(),
+        telegram_chat: String::new(),
     })
+}
+
+fn normalize_telegram(token: &str, chat: &str) -> Result<(String, String), String> {
+    let token = token.trim().to_string();
+    let chat = chat.trim().to_string();
+    if token.is_empty() || !token.contains(':') {
+        return Err(
+            "Paste the bot token from @BotFather (it looks like 123456789:AAE...).".to_string(),
+        );
+    }
+    if chat.is_empty() {
+        return Err(
+            "Enter the Telegram channel: its @username or an id like -1001234567890.".to_string(),
+        );
+    }
+    Ok((token, chat))
+}
+
+/// Creates a Telegram-sync vault. `token` is a bot token from @BotFather and
+/// `chat` is a channel the bot can post and pin in.
+pub fn create_telegram_vault(token: &str, chat: &str) -> Result<(SyncConfig, String), String> {
+    let (token, chat) = normalize_telegram(token, chat)?;
+    let agent = tg_agent();
+    tg_validate(&agent, &token, &chat)?;
+    create_telegram_vault_in(&crate::data_dir().join("vaults"), &token, &chat)
+}
+
+fn create_telegram_vault_in(
+    root: &Path,
+    token: &str,
+    chat: &str,
+) -> Result<(SyncConfig, String), String> {
+    let (vault_id, key) = fresh_vault_keys()?;
+    let folder = local_vault_dir(root, &vault_id);
+    write_vault_meta(&folder, &vault_id)?;
+    let cfg = SyncConfig {
+        folder,
+        vault_id,
+        key,
+        role: SyncRole::Telegram,
+        port: 0,
+        hub_urls: Vec::new(),
+        telegram_token: token.to_string(),
+        telegram_chat: chat.to_string(),
+    };
+    let code = connect_code(&cfg)?;
+    Ok((cfg, code))
+}
+
+/// Joins a Telegram-sync vault using the pairing code from another device.
+pub fn join_telegram_vault(code: &str) -> Result<SyncConfig, String> {
+    join_telegram_vault_in(&crate::data_dir().join("vaults"), code)
+}
+
+fn join_telegram_vault_in(root: &Path, code: &str) -> Result<SyncConfig, String> {
+    let parsed = parse_connect_code(code)?;
+    let Some(creds) = parsed.telegram else {
+        return Err("That pairing code is not for Telegram sync.".to_string());
+    };
+    let folder = local_vault_dir(root, &parsed.vault_id);
+    write_vault_meta(&folder, &parsed.vault_id)?;
+    Ok(SyncConfig {
+        folder,
+        vault_id: parsed.vault_id,
+        key: parsed.key,
+        role: SyncRole::Telegram,
+        port: 0,
+        hub_urls: Vec::new(),
+        telegram_token: creds.token,
+        telegram_chat: creds.chat,
+    })
+}
+
+/// Joins any direct or Telegram vault from its pairing code. Cloud-folder codes
+/// still need the shared folder path and `join_vault`.
+pub fn join_from_code(code: &str) -> Result<SyncConfig, String> {
+    let parsed = parse_connect_code(code)?;
+    if parsed.telegram.is_some() {
+        join_telegram_vault(code)
+    } else if !parsed.hub_urls.is_empty() {
+        join_direct_vault(code)
+    } else {
+        Err(
+            "That is a cloud-folder pairing code. Pass the shared folder path to join it."
+                .to_string(),
+        )
+    }
 }
 
 fn expand_home(path: &Path) -> PathBuf {
@@ -617,6 +778,7 @@ pub fn sync_store(store: &mut Store, cfg: &SyncConfig) -> Result<SyncOutcome, St
             pull_remote_frames(store, cfg, &hub, &own, &mut out)?;
             import_available(store, cfg, &mut out)?;
         }
+        SyncRole::Telegram => sync_telegram(store, cfg, &mut out)?,
     }
     out.devices = store.remote_device_count();
     Ok(out)
@@ -1022,6 +1184,409 @@ fn pull_remote_frames(
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Telegram sync: encrypted frames stored as documents in a private channel
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct TgEntry {
+    device: String,
+    frame: String,
+    file_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TgManifest {
+    format: String,
+    entries: Vec<TgEntry>,
+}
+
+impl TgManifest {
+    fn empty() -> Self {
+        Self {
+            format: TG_MANIFEST_FORMAT.to_string(),
+            entries: Vec::new(),
+        }
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| format!("encode manifest: {e}"))
+    }
+}
+
+struct TgPinned {
+    message_id: i64,
+    file_id: String,
+}
+
+fn telegram_params(cfg: &SyncConfig) -> Result<(String, String), String> {
+    normalize_telegram(&cfg.telegram_token, &cfg.telegram_chat)
+}
+
+fn tg_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(TG_TIMEOUT))
+        .http_status_as_error(false)
+        .build()
+        .new_agent()
+}
+
+fn tg_err_text(e: &ureq::Error, token: &str) -> String {
+    // Transport errors can echo the request URL, which contains the bot token.
+    e.to_string().replace(token, "***")
+}
+
+fn tg_error(code: i64, desc: &str, token: &str) -> String {
+    let desc = desc.replace(token, "***");
+    let low = desc.to_ascii_lowercase();
+    if code == 401 || low.contains("unauthorized") {
+        "Telegram rejected the bot token. Copy it again from @BotFather.".to_string()
+    } else if low.contains("chat not found") {
+        "Telegram couldn't find that channel. Use its @username or an id like -1001234567890, and add the bot as an admin.".to_string()
+    } else if code == 403
+        || low.contains("chat_write_forbidden")
+        || low.contains("not enough rights")
+        || low.contains("have no rights")
+    {
+        "The bot can't post or pin in that channel. Add it as an admin with post and pin permissions."
+            .to_string()
+    } else if code == 429 || low.contains("too many requests") {
+        "Telegram is rate limiting this bot. Try again in a minute.".to_string()
+    } else {
+        format!("Telegram: {desc}")
+    }
+}
+
+fn tg_parse_json(
+    res: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    token: &str,
+    what: &str,
+) -> Result<serde_json::Value, String> {
+    let mut resp =
+        res.map_err(|e| format!("Telegram {what} failed: {}", tg_err_text(&e, token)))?;
+    let raw = resp
+        .body_mut()
+        .with_config()
+        .limit(4 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| format!("Telegram {what} failed: {}", tg_err_text(&e, token)))?;
+    let value: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|_| format!("Telegram {what} returned an unreadable response."))?;
+    if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        let code = value
+            .get("error_code")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let desc = value
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("request failed");
+        return Err(tg_error(code, desc, token));
+    }
+    Ok(value)
+}
+
+fn tg_call(
+    agent: &ureq::Agent,
+    token: &str,
+    method: &str,
+    params: &[(&str, String)],
+) -> Result<serde_json::Value, String> {
+    let url = format!("{TELEGRAM_API}/bot{token}/{method}");
+    let res = agent
+        .post(&url)
+        .send_form(params.iter().map(|(k, v)| (*k, v.as_str())));
+    tg_parse_json(res, token, method)
+}
+
+fn tg_validate(agent: &ureq::Agent, token: &str, chat: &str) -> Result<(), String> {
+    tg_call(agent, token, "getMe", &[])?;
+    tg_call(agent, token, "getChat", &[("chat_id", chat.to_string())])?;
+    Ok(())
+}
+
+fn tg_download(
+    agent: &ureq::Agent,
+    token: &str,
+    file_id: &str,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    let info = tg_call(agent, token, "getFile", &[("file_id", file_id.to_string())])?;
+    let path = info
+        .pointer("/result/file_path")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "Telegram didn't return a file path.".to_string())?;
+    let url = format!("{TELEGRAM_API}/file/bot{token}/{path}");
+    let mut resp = agent
+        .get(&url)
+        .call()
+        .map_err(|e| format!("Telegram file download failed: {}", tg_err_text(&e, token)))?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        return Err(format!("Telegram file download failed ({status})."));
+    }
+    resp.body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|e| format!("Telegram file download failed: {}", tg_err_text(&e, token)))
+}
+
+fn tg_pinned_from_chat(chat_json: &serde_json::Value) -> Option<TgPinned> {
+    let pin = chat_json.pointer("/result/pinned_message")?;
+    if pin.get("caption").and_then(serde_json::Value::as_str) != Some(TG_MANIFEST_CAPTION) {
+        return None;
+    }
+    Some(TgPinned {
+        message_id: pin.get("message_id")?.as_i64()?,
+        file_id: pin.pointer("/document/file_id")?.as_str()?.to_string(),
+    })
+}
+
+fn tg_fetch_manifest(
+    agent: &ureq::Agent,
+    token: &str,
+    pin: &TgPinned,
+) -> Result<TgManifest, String> {
+    let bytes = tg_download(agent, token, &pin.file_id, TG_MAX_MANIFEST_BYTES)?;
+    let manifest: TgManifest = serde_json::from_slice(&bytes)
+        .map_err(|_| "The Telegram vault manifest is unreadable.".to_string())?;
+    if manifest.format != TG_MANIFEST_FORMAT {
+        return Err("The pinned Telegram message is not a Widetok manifest.".to_string());
+    }
+    Ok(manifest)
+}
+
+fn tg_create_manifest(
+    agent: &ureq::Agent,
+    token: &str,
+    chat: &str,
+    had_foreign_pin: bool,
+) -> Result<TgPinned, String> {
+    let bytes = TgManifest::empty().bytes()?;
+    let part = ureq::unversioned::multipart::Part::bytes(&bytes)
+        .file_name("widetok-manifest.json")
+        .mime_str("application/json")
+        .map_err(|e| format!("manifest part: {e}"))?;
+    let form = ureq::unversioned::multipart::Form::new()
+        .text("chat_id", chat)
+        .text("caption", TG_MANIFEST_CAPTION)
+        .part("document", part);
+    let url = format!("{TELEGRAM_API}/bot{token}/sendDocument");
+    let sent = tg_parse_json(agent.post(&url).send(form), token, "sendDocument")?;
+    let message_id = sent
+        .pointer("/result/message_id")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| "Telegram didn't return the manifest message.".to_string())?;
+    let file_id = sent
+        .pointer("/result/document/file_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "Telegram didn't return the manifest file.".to_string())?
+        .to_string();
+    // getChat only reports one pinned message; clear a foreign pin so the manifest is it.
+    if had_foreign_pin {
+        tg_call(
+            agent,
+            token,
+            "unpinAllMessages",
+            &[("chat_id", chat.to_string())],
+        )?;
+    }
+    tg_call(
+        agent,
+        token,
+        "pinChatMessage",
+        &[
+            ("chat_id", chat.to_string()),
+            ("message_id", message_id.to_string()),
+            ("disable_notification", "true".to_string()),
+        ],
+    )?;
+    Ok(TgPinned {
+        message_id,
+        file_id,
+    })
+}
+
+fn tg_update_manifest(
+    agent: &ureq::Agent,
+    token: &str,
+    chat: &str,
+    pin: &TgPinned,
+    manifest: &TgManifest,
+) -> Result<(), String> {
+    let bytes = manifest.bytes()?;
+    let media = serde_json::json!({
+        "type": "document",
+        "media": "attach://manifest",
+        "caption": TG_MANIFEST_CAPTION
+    })
+    .to_string();
+    let part = ureq::unversioned::multipart::Part::bytes(&bytes)
+        .file_name("widetok-manifest.json")
+        .mime_str("application/json")
+        .map_err(|e| format!("manifest part: {e}"))?;
+    let message_id = pin.message_id.to_string();
+    let form = ureq::unversioned::multipart::Form::new()
+        .text("chat_id", chat)
+        .text("message_id", &message_id)
+        .text("media", &media)
+        .part("manifest", part);
+    let url = format!("{TELEGRAM_API}/bot{token}/editMessageMedia");
+    tg_parse_json(agent.post(&url).send(form), token, "editMessageMedia")?;
+    Ok(())
+}
+
+fn tg_upload_frame(
+    agent: &ureq::Agent,
+    token: &str,
+    chat: &str,
+    device: &str,
+    frame: &str,
+    blob: &[u8],
+) -> Result<String, String> {
+    let name = format!("{device}_{frame}.wtf");
+    let part = ureq::unversioned::multipart::Part::bytes(blob)
+        .file_name(&name)
+        .mime_str("application/octet-stream")
+        .map_err(|e| format!("frame part: {e}"))?;
+    let form = ureq::unversioned::multipart::Form::new()
+        .text("chat_id", chat)
+        .part("document", part);
+    let url = format!("{TELEGRAM_API}/bot{token}/sendDocument");
+    let sent = tg_parse_json(agent.post(&url).send(form), token, "sendDocument")?;
+    sent.pointer("/result/document/file_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "Telegram didn't return the uploaded frame.".to_string())
+}
+
+fn tg_ensure_manifest(
+    agent: &ureq::Agent,
+    token: &str,
+    chat: &str,
+) -> Result<(TgPinned, TgManifest), String> {
+    let chat_json = tg_call(agent, token, "getChat", &[("chat_id", chat.to_string())])?;
+    if let Some(pin) = tg_pinned_from_chat(&chat_json) {
+        let manifest = tg_fetch_manifest(agent, token, &pin)?;
+        return Ok((pin, manifest));
+    }
+    let had_foreign_pin = chat_json.pointer("/result/pinned_message").is_some();
+    let pin = tg_create_manifest(agent, token, chat, had_foreign_pin)?;
+    Ok((pin, TgManifest::empty()))
+}
+
+fn sync_telegram(store: &mut Store, cfg: &SyncConfig, out: &mut SyncOutcome) -> Result<(), String> {
+    let (token, chat) = telegram_params(cfg)?;
+    export_pending(store, cfg, out)?;
+    let agent = tg_agent();
+    let (pin, mut manifest) = tg_ensure_manifest(&agent, &token, &chat)?;
+    let own = store.device_id().to_string();
+    let mut known: std::collections::HashSet<(String, String)> = manifest
+        .entries
+        .iter()
+        .map(|e| (e.device.clone(), e.frame.clone()))
+        .collect();
+
+    let mut added = false;
+    for (device, frame) in list_frames(&cfg.folder) {
+        if device != own || known.contains(&(device.clone(), frame.clone())) {
+            continue;
+        }
+        if manifest.entries.len() >= MAX_FILES_PER_DEVICE {
+            push_error(out, "Telegram vault manifest is full".to_string());
+            break;
+        }
+        let path = cfg
+            .folder
+            .join("shards")
+            .join(&device)
+            .join(format!("{frame}.wtf"));
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > MAX_FRAME_BYTES {
+            continue;
+        }
+        let blob = std::fs::read(&path).map_err(|e| format!("read frame: {e}"))?;
+        match tg_upload_frame(&agent, &token, &chat, &device, &frame, &blob) {
+            Ok(file_id) => {
+                manifest.entries.push(TgEntry {
+                    device: device.clone(),
+                    frame: frame.clone(),
+                    file_id,
+                });
+                known.insert((device, frame));
+                added = true;
+            }
+            Err(e) => {
+                push_error(out, format!("{device}/{frame}: {e}"));
+                break;
+            }
+        }
+    }
+    if added {
+        // Merge with what another device may have written meanwhile.
+        let fresh = tg_call(&agent, &token, "getChat", &[("chat_id", chat.clone())])
+            .ok()
+            .and_then(|c| tg_pinned_from_chat(&c))
+            .and_then(|p| tg_fetch_manifest(&agent, &token, &p).ok());
+        if let Some(fresh) = fresh {
+            let mut merged = fresh;
+            for entry in &manifest.entries {
+                if !merged
+                    .entries
+                    .iter()
+                    .any(|m| m.device == entry.device && m.frame == entry.frame)
+                {
+                    merged.entries.push(entry.clone());
+                }
+            }
+            manifest = merged;
+        }
+        tg_update_manifest(&agent, &token, &chat, &pin, &manifest)?;
+    }
+
+    let mut per_device = std::collections::HashMap::<String, usize>::new();
+    for entry in &manifest.entries {
+        if entry.device == own
+            || decode_hex::<16>(&entry.device).is_err()
+            || decode_hex::<16>(&entry.frame).is_err()
+        {
+            continue;
+        }
+        let target = cfg
+            .folder
+            .join("shards")
+            .join(&entry.device)
+            .join(format!("{}.wtf", entry.frame));
+        if target.exists() || store.frame_imported(&entry.frame).unwrap_or(false) {
+            continue;
+        }
+        let count = per_device.entry(entry.device.clone()).or_insert(0);
+        if *count >= MAX_FILES_PER_DEVICE {
+            continue;
+        }
+        *count += 1;
+        match tg_download(&agent, &token, &entry.file_id, MAX_FRAME_BYTES) {
+            Ok(blob) => {
+                if blob.len() < HEADER_LEN + 16 || &blob[..4] != MAGIC {
+                    push_error(
+                        out,
+                        format!("{}/{}: bad frame from Telegram", entry.device, entry.frame),
+                    );
+                    continue;
+                }
+                if let Err(e) = write_frame_file(&cfg.folder, &entry.device, &entry.frame, &blob) {
+                    push_error(out, format!("{}/{}: {e}", entry.device, entry.frame));
+                }
+            }
+            Err(e) => push_error(out, format!("{}/{}: {e}", entry.device, entry.frame)),
+        }
+    }
+    import_available(store, cfg, out)
 }
 
 fn export_pending(
@@ -1509,6 +2074,47 @@ mod tests {
     }
 
     #[test]
+    fn telegram_code_roundtrip_and_rejects_other_modes() {
+        let root = temp_dir("tg");
+        let (cfg, code) = create_telegram_vault_in(
+            &root.join("host-vaults"),
+            "123456789:AAFakeTokenForTests",
+            "-1001234567890",
+        )
+        .unwrap();
+        assert_eq!(cfg.role, SyncRole::Telegram);
+        let parsed = parse_connect_code(&code).unwrap();
+        assert_eq!(
+            parsed.telegram,
+            Some(TelegramCreds {
+                token: "123456789:AAFakeTokenForTests".to_string(),
+                chat: "-1001234567890".to_string(),
+            })
+        );
+        assert!(parsed.hub_urls.is_empty());
+        let joined = join_telegram_vault_in(&root.join("client-vaults"), &code).unwrap();
+        assert_eq!(joined.role, SyncRole::Telegram);
+        assert_eq!(joined.vault_id, cfg.vault_id);
+        assert_eq!(joined.key, cfg.key);
+        assert_eq!(joined.telegram_token, cfg.telegram_token);
+        assert_eq!(joined.telegram_chat, cfg.telegram_chat);
+        // Other join paths refuse a Telegram code.
+        assert!(join_direct_vault_in(&root.join("x"), &code).is_err());
+        assert!(join_vault(&root.join("y"), &code).is_err());
+        // A direct or folder code is refused by the Telegram join.
+        let (direct, direct_code) = create_direct_vault_in(&root.join("d")).unwrap();
+        assert!(join_telegram_vault_in(&root.join("z"), &direct_code).is_err());
+        let (folder, folder_code) = create_vault(&root.join("f")).unwrap();
+        assert!(join_telegram_vault_in(&root.join("w"), &folder_code).is_err());
+        assert_ne!(direct.vault_id, folder.vault_id);
+        // Empty or malformed code parts are rejected.
+        assert!(join_telegram_vault_in(&root.join("q"), "WTV3bad").is_err());
+        assert!(normalize_telegram("no-colon", "-100").is_err());
+        assert!(normalize_telegram("123:abc", "  ").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn direct_sync_exchanges_frames_over_local_http() {
         let root = temp_dir("direct");
         let (host, code) = create_direct_vault_in(&root.join("host-vaults")).unwrap();
@@ -1708,6 +2314,8 @@ mod tests {
             role: SyncRole::Folder,
             port: 0,
             hub_urls: Vec::new(),
+            telegram_token: String::new(),
+            telegram_chat: String::new(),
         };
         let out = sync_store(&mut thief, &bad).unwrap();
         assert_eq!(out.imported_records, 0);

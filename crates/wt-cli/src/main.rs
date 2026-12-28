@@ -140,7 +140,14 @@ enum SyncCmd {
     },
     /// Host a direct-sync vault on this computer (LAN / Tailscale) and print its pairing code
     Host,
-    /// Join a vault: direct sync with just --code, or cloud folder with --folder and --code
+    /// Create a Telegram-sync vault using a bot token and private channel
+    Telegram {
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        chat: String,
+    },
+    /// Join a vault: direct or Telegram sync with just --code, or cloud folder with --folder and --code
     Join {
         #[arg(long)]
         folder: Option<PathBuf>,
@@ -392,10 +399,20 @@ fn main() -> Result<()> {
                     "note: keep the Widetok desktop app open on this computer to serve the vault"
                 );
             }
+            SyncCmd::Telegram { token, chat } => {
+                let (cfg, code) =
+                    sync::create_telegram_vault(&token, &chat).map_err(anyhow::Error::msg)?;
+                sync::save_config(&cfg).map_err(anyhow::Error::msg)?;
+                let mut store = Store::open(&db).msg()?;
+                store.reset_sync().msg()?;
+                let out =
+                    sync::sync_store(&mut store, &cfg).map_err(|e| anyhow::anyhow!("sync: {e}"))?;
+                print_sync(&cfg, &out, Some(&code));
+            }
             SyncCmd::Join { folder, code } => {
                 let cfg = match folder {
                     Some(folder) => sync::join_vault(&folder, &code).map_err(anyhow::Error::msg)?,
-                    None => sync::join_direct_vault(&code).map_err(anyhow::Error::msg)?,
+                    None => sync::join_from_code(&code).map_err(anyhow::Error::msg)?,
                 };
                 sync::save_config(&cfg).map_err(anyhow::Error::msg)?;
                 let mut store = Store::open(&db).msg()?;
@@ -416,6 +433,15 @@ fn main() -> Result<()> {
                     println!("sync: not connected");
                     return Ok(());
                 };
+                let mode = match cfg.role {
+                    sync::SyncRole::Folder => "cloud folder".to_string(),
+                    sync::SyncRole::Host => format!("direct host ({})", cfg.hub_urls.join(", ")),
+                    sync::SyncRole::Client => {
+                        format!("direct client ({})", cfg.hub_urls.join(", "))
+                    }
+                    sync::SyncRole::Telegram => format!("telegram ({})", cfg.telegram_chat),
+                };
+                println!("mode:    {mode}");
                 println!("vault:  {}", cfg.folder.display());
                 println!("vault id: {}", cfg.vault_id);
                 if let Ok(store) = Store::open(&db) {
@@ -542,9 +568,7 @@ fn print_sync(cfg: &SyncConfig, out: &SyncOutcome, code: Option<&str>) {
     println!("vault:   {}", cfg.folder.display());
     println!("vault id: {}", &cfg.vault_id[..cfg.vault_id.len().min(8)]);
     if let Some(c) = code {
-        println!(
-            "\npairing code (paste this on your other computer in Sync -> Join vault):\n  {c}\n"
-        );
+        println!("\npairing code (paste this on your other computer in Widetok Sync):\n  {c}\n");
     }
     println!("sync:    {}", out.one_line());
     for e in &out.errors {

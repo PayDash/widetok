@@ -144,9 +144,18 @@ enum Job {
     Sync { action: SyncAction, query: Query },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncMode {
+    Direct,
+    Telegram,
+    Folder,
+}
+
 enum SyncAction {
     Host,
     JoinDirect { code: String },
+    TelegramCreate { token: String, chat: String },
+    TelegramJoin { code: String },
     Create { folder: String },
     Join { folder: String, code: String },
     Run,
@@ -197,8 +206,10 @@ struct App {
     sync_error: Option<String>,
     sync_folder: TextEdit,
     sync_code_input: TextEdit,
+    sync_token: TextEdit,
+    sync_chat: TextEdit,
     show_code: bool,
-    show_folder_sync: bool,
+    sync_mode: SyncMode,
 }
 
 impl App {
@@ -331,6 +342,38 @@ impl App {
         self.send_sync(SyncAction::JoinDirect { code });
     }
 
+    fn sync_telegram_create(&mut self) {
+        if self.sync_busy {
+            return;
+        }
+        let token = self.sync_token.text.trim().to_string();
+        let chat = self.sync_chat.text.trim().to_string();
+        if token.is_empty() {
+            self.sync_error = Some("Paste the bot token from @BotFather first.".to_string());
+            return;
+        }
+        if chat.is_empty() {
+            self.sync_error = Some(
+                "Enter the private channel: its @username or an id like -1001234567890."
+                    .to_string(),
+            );
+            return;
+        }
+        self.send_sync(SyncAction::TelegramCreate { token, chat });
+    }
+
+    fn sync_telegram_join(&mut self) {
+        if self.sync_busy {
+            return;
+        }
+        let code = self.sync_code_input.text.trim().to_string();
+        if code.is_empty() {
+            self.sync_error = Some("Paste the pairing code from the other computer.".to_string());
+            return;
+        }
+        self.send_sync(SyncAction::TelegramJoin { code });
+    }
+
     fn sync_run(&mut self) {
         if self.sync.is_none() || self.sync_busy {
             return;
@@ -381,10 +424,12 @@ impl App {
                                 self.show_code = true;
                                 self.sync_code_input = TextEdit::default();
                                 self.sync_folder = TextEdit::default();
+                                self.sync_token = TextEdit::default();
+                                self.sync_chat = TextEdit::default();
                             }
                             if had && self.sync.is_none() {
                                 self.show_code = false;
-                                self.show_folder_sync = false;
+                                self.sync_mode = SyncMode::Direct;
                                 self.sync_last = None;
                                 if self.filter_device.take().is_some() {
                                     self.reload();
@@ -479,8 +524,10 @@ fn init() -> App {
         sync_error: None,
         sync_folder: TextEdit::default(),
         sync_code_input: TextEdit::default(),
+        sync_token: TextEdit::default(),
+        sync_chat: TextEdit::default(),
         show_code: false,
-        show_folder_sync: false,
+        sync_mode: SyncMode::Direct,
     }
 }
 
@@ -638,6 +685,24 @@ fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                         }
                         SyncAction::JoinDirect { code } => {
                             let cfg = sync::join_direct_vault(&code)?;
+                            sync::save_config(&cfg)?;
+                            s.reset_sync()?;
+                            config = Some(cfg.clone());
+                            update.config = Some(cfg.clone());
+                            update.outcome = Some(sync::sync_store(s, &cfg)?);
+                            reload = true;
+                        }
+                        SyncAction::TelegramCreate { token, chat } => {
+                            let (cfg, _) = sync::create_telegram_vault(&token, &chat)?;
+                            sync::save_config(&cfg)?;
+                            s.reset_sync()?;
+                            config = Some(cfg.clone());
+                            update.config = Some(cfg.clone());
+                            update.outcome = Some(sync::sync_store(s, &cfg)?);
+                            reload = true;
+                        }
+                        SyncAction::TelegramJoin { code } => {
+                            let cfg = sync::join_telegram_vault(&code)?;
                             sync::save_config(&cfg)?;
                             s.reset_sync()?;
                             config = Some(cfg.clone());
@@ -1066,7 +1131,7 @@ fn card_header(title: &str, subtitle: &str, p: &Pal) -> El {
             text(subtitle)
                 .font(st_caption())
                 .color(p.text_secondary)
-                .single_line(),
+                .wrap(),
         )
 }
 
@@ -1388,8 +1453,8 @@ fn theme_cycle_button(p: &Pal) -> El {
         .child(svg_icon(&ic::PALETTE, 18.0).color(p.text_secondary))
 }
 
-fn sidebar_el(s: &App, p: &Pal) -> El {
-    let open = s.sidebar_open;
+fn sidebar_el(s: &App, p: &Pal, narrow: bool) -> El {
+    let open = s.sidebar_open && !narrow;
     let width = if open { SIDEBAR_W } else { RAIL_W };
     let pad = if open { 16.0 } else { 12.0 };
     let mut bar = col()
@@ -1578,6 +1643,9 @@ fn filter_bar_el(s: &App, p: &Pal) -> El {
     let mut dev_group = row()
         .gap(4.0)
         .items_center()
+        .flex_wrap()
+        .grow(1.0)
+        .min_w(0.0)
         .child(
             text("DEVICE")
                 .font(label_style())
@@ -1627,6 +1695,9 @@ fn filter_bar_el(s: &App, p: &Pal) -> El {
     let mut agent_group = row()
         .gap(4.0)
         .items_center()
+        .flex_wrap()
+        .grow(1.0)
+        .min_w(0.0)
         .child(
             text("AGENT")
                 .font(label_style())
@@ -1679,6 +1750,7 @@ fn filter_bar_el(s: &App, p: &Pal) -> El {
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .px(24.0)
                 .py(8.0)
                 .gap(6.0)
@@ -1744,7 +1816,7 @@ fn scan_button(s: &App, p: &Pal) -> El {
 /// tab bar. The OS caption buttons are overlaid by Rune at the trailing edge
 /// (Windows) or traffic lights at the leading edge (macOS), so the editable
 /// content is padded clear of `leading`/`trailing`. The band drags the window.
-fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32) -> El {
+fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32, narrow: bool) -> El {
     let current = s.report_current();
     let caption = match current {
         Some(r) => friendly_range(&r.from_day, &r.to_day),
@@ -1757,6 +1829,7 @@ fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32) -> El {
     let mut right = row().gap(12.0).items_center();
     if let Some(info) = &s.scan
         && info.inserted > 0
+        && !narrow
     {
         right = right.child(pill(&format!("+{} new", info.inserted), p.positive));
     }
@@ -1791,7 +1864,7 @@ fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32) -> El {
                 .color(p.text_secondary)
                 .single_line(),
         );
-    row()
+    let mut bar = row()
         .key("titlebar")
         .w_full()
         .h(BAR_H)
@@ -1809,26 +1882,29 @@ fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32) -> El {
             ],
         )
         .window_drag_thresholded()
-        .child(sidebar_toggle(s.sidebar_open, p))
-        .child(tab)
-        .child(
+        .child(sidebar_toggle(s.sidebar_open && !narrow, p))
+        .child(tab);
+    if !narrow {
+        bar = bar.child(
             text(caption)
                 .font(TextStyle::new(12.0, 400.0))
                 .color(p.text_secondary)
                 .single_line(),
-        )
-        .child(el().grow(1.0))
-        .child(
-            right
-                .child(
-                    text(updated)
-                        .font(TextStyle::new(11.0, 450.0))
-                        .color(p.text_muted)
-                        .single_line(),
-                )
-                .child(period_picker(s.period, p))
-                .child(scan_button(s, p)),
-        )
+        );
+    }
+    bar.child(el().grow(1.0).min_w(0.0)).child(
+        right
+            .child(if narrow {
+                el()
+            } else {
+                text(updated)
+                    .font(TextStyle::new(11.0, 450.0))
+                    .color(p.text_muted)
+                    .single_line()
+            })
+            .child(period_picker(s.period, p))
+            .child(scan_button(s, p)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1941,7 +2017,7 @@ fn device_label(d: &DeviceInfo, compact: bool) -> String {
     }
 }
 
-fn today_hero(r: &Report, p: &Pal) -> El {
+fn today_hero(r: &Report, p: &Pal, narrow: bool) -> El {
     let today_name = today_key();
     let (today, yday) = today_stats(r);
     let prev_tokens = yday.as_ref().map(|y| y.tokens as f64).unwrap_or(0.0);
@@ -1954,6 +2030,7 @@ fn today_hero(r: &Report, p: &Pal) -> El {
         .child(
             row()
                 .items_center()
+                .flex_wrap()
                 .gap(8.0)
                 .child(
                     el().size(6.0, 6.0)
@@ -1972,6 +2049,7 @@ fn today_hero(r: &Report, p: &Pal) -> El {
         .child(
             row()
                 .items_end()
+                .flex_wrap()
                 .gap(10.0)
                 .child(
                     text(fmt_tokens(today.tokens))
@@ -2009,6 +2087,7 @@ fn today_hero(r: &Report, p: &Pal) -> El {
         .child(
             row()
                 .items_center()
+                .flex_wrap()
                 .gap(8.0)
                 .child(pill(&dt, dc))
                 .child(
@@ -2103,8 +2182,12 @@ fn today_hero(r: &Report, p: &Pal) -> El {
         );
     }
     let days_total: u64 = tail.iter().map(|d| d.tokens).sum();
-    let right = col()
-        .w(236.0)
+    let mut right = if narrow {
+        col().w_full()
+    } else {
+        col().w(236.0)
+    };
+    right = right
         .gap(8.0)
         .child(
             row()
@@ -2138,14 +2221,16 @@ fn today_hero(r: &Report, p: &Pal) -> El {
         )
         .border_gradient(1.0, p.primary_hi.alpha(0.55), p.border_soft)
         .box_shadow(glow_shadow(p.glow.alpha(0.42), 10.0, 30.0, -10.0))
-        .child(
+        .child(if narrow {
+            col().w_full().gap(18.0).child(left).child(right)
+        } else {
             row()
                 .w_full()
                 .items_center()
                 .gap(24.0)
                 .child(left)
-                .child(right),
-        )
+                .child(right)
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2202,7 +2287,7 @@ fn stat_tile(
         )
 }
 
-fn stat_row(r: &Report, p: &Pal) -> El {
+fn stat_row(r: &Report, p: &Pal, narrow: bool) -> El {
     let t = &r.totals;
     let prev = &r.prev;
     let days = r.days;
@@ -2219,11 +2304,8 @@ fn stat_row(r: &Report, p: &Pal) -> El {
     } else {
         0
     };
-    row()
-        .w_full()
-        .gap(14.0)
-        .items_stretch()
-        .child(stat_tile(
+    let tiles = [
+        stat_tile(
             "stat-tokens",
             "TOKENS",
             &fmt_tokens(t.tokens),
@@ -2233,8 +2315,8 @@ fn stat_row(r: &Report, p: &Pal) -> El {
             &ic::TOKENS,
             p.primary,
             p,
-        ))
-        .child(stat_tile(
+        ),
+        stat_tile(
             "stat-cost",
             "COST",
             &fmt_usd(t.cost_micros),
@@ -2244,8 +2326,8 @@ fn stat_row(r: &Report, p: &Pal) -> El {
             &ic::COST,
             p.violet,
             p,
-        ))
-        .child(stat_tile(
+        ),
+        stat_tile(
             "stat-calls",
             "API CALLS",
             &fmt_int(t.calls),
@@ -2255,8 +2337,8 @@ fn stat_row(r: &Report, p: &Pal) -> El {
             &ic::CALLS,
             p.cyan,
             p,
-        ))
-        .child(stat_tile(
+        ),
+        stat_tile(
             "stat-days",
             "ACTIVE DAYS",
             &format!("{}", t.active_days),
@@ -2266,7 +2348,22 @@ fn stat_row(r: &Report, p: &Pal) -> El {
             &ic::DAYS,
             p.positive,
             p,
-        ))
+        ),
+    ];
+    if narrow {
+        let mut grid = col().w_full().gap(12.0);
+        let mut iter = tiles.into_iter();
+        while let (Some(a), Some(b)) = (iter.next(), iter.next()) {
+            grid = grid.child(row().w_full().gap(12.0).items_stretch().child(a).child(b));
+        }
+        grid
+    } else {
+        let mut tiles_row = row().w_full().gap(14.0).items_stretch();
+        for tile in tiles {
+            tiles_row = tiles_row.child(tile);
+        }
+        tiles_row
+    }
 }
 
 fn metric_toggle(cur: Metric, p: &Pal) -> El {
@@ -2998,54 +3095,69 @@ fn devices_strip(r: &Report, p: &Pal) -> El {
     strip
 }
 
-fn overview(r: &Report, s: &App, p: &Pal) -> El {
+fn overview(r: &Report, s: &App, p: &Pal, narrow: bool) -> El {
     let mut page = col()
         .key("tab-overview")
         .w_full()
         .gap(16.0)
-        .child(today_hero(r, p))
-        .child(stat_row(r, p));
+        .child(today_hero(r, p, narrow))
+        .child(stat_row(r, p, narrow));
     if !r.devices.is_empty() && (s.sync.is_some() || r.facets.devices.len() > 1) {
         page = page.child(devices_strip(r, p));
     }
-    page.child(
-        row()
-            .w_full()
-            .gap(16.0)
-            .items_stretch()
-            .child(daily_card(r, s, p))
-            .child(agent_split_card(r, s, p)),
-    )
-    .child(
-        row()
-            .w_full()
-            .gap(16.0)
-            .items_stretch()
-            .child(breakdown_card(
-                "models-card",
-                "Top models",
-                "By token volume",
-                &entries_models(r, p),
-                s,
-                p,
-            ))
-            .child(breakdown_card(
-                "projects-card",
-                "Top projects",
-                "Where the work happened",
-                &entries_projects(r, p),
-                s,
-                p,
-            )),
-    )
-    .child(
-        row()
-            .w_full()
-            .gap(16.0)
-            .items_stretch()
-            .child(tools_card(r, false, "tools-card", p).grow(1.35).min_w(0.0))
-            .child(sessions_card(r, s, p).grow(1.0).min_w(0.0)),
-    )
+    let daily = daily_card(r, s, p);
+    let agents = agent_split_card(r, s, p);
+    let models = breakdown_card(
+        "models-card",
+        "Top models",
+        "By token volume",
+        &entries_models(r, p),
+        s,
+        p,
+    );
+    let projects = breakdown_card(
+        "projects-card",
+        "Top projects",
+        "Where the work happened",
+        &entries_projects(r, p),
+        s,
+        p,
+    );
+    let tools = tools_card(r, false, "tools-card", p).grow(1.35).min_w(0.0);
+    let sessions = sessions_card(r, s, p).grow(1.0).min_w(0.0);
+    if narrow {
+        page.child(daily)
+            .child(agents)
+            .child(models)
+            .child(projects)
+            .child(tools)
+            .child(sessions)
+    } else {
+        page.child(
+            row()
+                .w_full()
+                .gap(16.0)
+                .items_stretch()
+                .child(daily)
+                .child(agents),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(16.0)
+                .items_stretch()
+                .child(models)
+                .child(projects),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(16.0)
+                .items_stretch()
+                .child(tools)
+                .child(sessions),
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3634,57 +3746,225 @@ fn sync_setup_card(s: &App, p: &Pal) -> El {
     let code_input = sync_field(
         "sync-code",
         "Pairing code",
-        if s.show_folder_sync {
-            "Paste the pairing code from the other computer"
-        } else {
-            "Paste the pairing code from the host computer"
+        match s.sync_mode {
+            SyncMode::Direct => "Paste the pairing code from the host computer",
+            _ => "Paste the pairing code from the other computer",
         },
         &s.sync_code_input,
         p,
         |s: &mut App| &mut s.sync_code_input,
     );
 
-    if s.show_folder_sync {
-        let folder_input = sync_field(
-            "sync-folder",
-            "Vault folder path",
-            "Path to a folder your cloud drive syncs",
-            &s.sync_folder,
-            p,
-            |s: &mut App| &mut s.sync_folder,
-        );
-        return card("sync-setup", p.primary, p)
+    match s.sync_mode {
+        SyncMode::Folder => {
+            let folder_input = sync_field(
+                "sync-folder",
+                "Vault folder path",
+                "Path to a folder your cloud drive syncs",
+                &s.sync_folder,
+                p,
+                |s: &mut App| &mut s.sync_folder,
+            );
+            card("sync-setup", p.primary, p)
+                .gap(10.0)
+                .child(card_header(
+                    "Sync through a cloud folder",
+                    "Point both computers at the same folder your cloud drive already syncs — Google Drive, OneDrive, iCloud Drive, Dropbox or Syncthing. Widetok writes only encrypted files there.",
+                    p,
+                ))
+                .child(el().h(4.0))
+                .child(section_label("VAULT FOLDER PATH", p))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(folder_input)
+                        .child(sync_primary_button(
+                            "sync-create",
+                            "Create vault",
+                            |s: &mut App, _: &mut Tx| s.sync_create(),
+                            p,
+                        )),
+                )
+                .child(
+                    text("On your first computer choose Create vault. You'll get a pairing code to paste on the next one.")
+                        .font(st_caption())
+                        .color(p.text_muted)
+                        .wrap(),
+                )
+                .child(el().h(2.0))
+                .child(hairline(p))
+                .child(el().h(2.0))
+                .child(section_label("JOIN A VAULT FROM ANOTHER COMPUTER", p))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(code_input)
+                        .child(sync_ghost_button(
+                            "sync-join",
+                            "Join vault",
+                            p.primary_hi,
+                            |s: &mut App, _: &mut Tx| s.sync_join(),
+                            p,
+                        )),
+                )
+                .child(
+                    text("Enter the same cloud folder path on both computers, then paste the pairing code.")
+                        .font(st_caption())
+                        .color(p.text_muted)
+                        .wrap(),
+                )
+                .child(sync_status_line(s, p))
+                .child(
+                    row()
+                        .pt(4.0)
+                        .gap(4.0)
+                        .flex_wrap()
+                        .child(sync_ghost_button(
+                            "sync-mode-toggle",
+                            "Use direct sync instead",
+                            p.text_secondary,
+                            |s: &mut App, _: &mut Tx| {
+                                s.sync_mode = SyncMode::Direct;
+                                s.sync_error = None;
+                            },
+                            p,
+                        ))
+                        .child(sync_ghost_button(
+                            "sync-mode-telegram",
+                            "Use Telegram instead",
+                            p.text_secondary,
+                            |s: &mut App, _: &mut Tx| {
+                                s.sync_mode = SyncMode::Telegram;
+                                s.sync_error = None;
+                            },
+                            p,
+                        )),
+                )
+        }
+        SyncMode::Telegram => {
+            let token_input = sync_field(
+                "sync-telegram-token",
+                "Bot token",
+                "Token from @BotFather, like 123456789:AAE...",
+                &s.sync_token,
+                p,
+                |s: &mut App| &mut s.sync_token,
+            );
+            let chat_input = sync_field(
+                "sync-telegram-chat",
+                "Channel or chat ID",
+                "@yourchannel or -1001234567890",
+                &s.sync_chat,
+                p,
+                |s: &mut App| &mut s.sync_chat,
+            );
+            card("sync-setup", p.primary, p)
+                .gap(10.0)
+                .child(card_header(
+                    "Sync through Telegram",
+                    "Create a bot with @BotFather and a private channel, add the bot as an admin, then connect it here. Widetok stores only encrypted files in that channel — no cloud drive or server of ours.",
+                    p,
+                ))
+                .child(el().h(4.0))
+                .child(section_label("BOT TOKEN", p))
+                .child(token_input)
+                .child(section_label("PRIVATE CHANNEL OR CHAT ID", p))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .flex_wrap()
+                        .child(chat_input)
+                        .child(sync_primary_button(
+                            "sync-telegram-create",
+                            "Connect Telegram",
+                            |s: &mut App, _: &mut Tx| s.sync_telegram_create(),
+                            p,
+                        )),
+                )
+                .child(
+                    text("Use a channel dedicated to Widetok. The bot needs permission to post and pin messages; the pinned message holds the frame index.")
+                        .font(st_caption())
+                        .color(p.text_muted)
+                        .wrap(),
+                )
+                .child(el().h(2.0))
+                .child(hairline(p))
+                .child(el().h(2.0))
+                .child(section_label("JOIN A TELEGRAM VAULT FROM ANOTHER COMPUTER", p))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(code_input)
+                        .child(sync_ghost_button(
+                            "sync-telegram-join",
+                            "Join with code",
+                            p.primary_hi,
+                            |s: &mut App, _: &mut Tx| s.sync_telegram_join(),
+                            p,
+                        )),
+                )
+                .child(
+                    text("Paste the pairing code from the computer that connected Telegram. It already includes the bot and channel, so there is nothing else to enter.")
+                        .font(st_caption())
+                        .color(p.text_muted)
+                        .wrap(),
+                )
+                .child(sync_status_line(s, p))
+                .child(
+                    row().pt(4.0).gap(4.0).flex_wrap().child(sync_ghost_button(
+                        "sync-mode-toggle",
+                        "Use direct sync instead",
+                        p.text_secondary,
+                        |s: &mut App, _: &mut Tx| {
+                            s.sync_mode = SyncMode::Direct;
+                            s.sync_error = None;
+                        },
+                        p,
+                    )),
+                )
+        }
+        SyncMode::Direct => card("sync-setup", p.primary, p)
             .gap(10.0)
             .child(card_header(
-                "Sync through a cloud folder",
-                "Point both computers at the same folder your cloud drive already syncs — Google Drive, OneDrive, iCloud Drive, Dropbox or Syncthing. Widetok writes only encrypted files there.",
+                "Share usage across your computers",
+                "No cloud drive needed. Host the vault on your main computer, then paste its pairing code on the other one. Works over the same Wi-Fi, or over Tailscale when you're away from home.",
                 p,
             ))
             .child(el().h(4.0))
-            .child(section_label("VAULT FOLDER PATH", p))
+            .child(section_label("THIS IS MY MAIN COMPUTER", p))
             .child(
                 row()
                     .w_full()
-                    .gap(8.0)
+                    .gap(10.0)
                     .items_center()
-                    .child(folder_input)
+                    .flex_wrap()
                     .child(sync_primary_button(
-                        "sync-create",
-                        "Create vault",
-                        |s: &mut App, _: &mut Tx| s.sync_create(),
+                        "sync-host",
+                        "Host vault on this computer",
+                        |s: &mut App, _: &mut Tx| s.sync_host(),
                         p,
-                    )),
-            )
-            .child(
-                text("On your first computer choose Create vault. You'll get a pairing code to paste on the next one.")
-                    .font(st_caption())
-                    .color(p.text_muted)
-                    .wrap(),
+                    ))
+                    .child(
+                        text("Stays online while Widetok is open. You'll get a pairing code to paste on the other computer.")
+                            .font(st_caption())
+                            .color(p.text_muted)
+                            .grow(1.0)
+                            .min_w(180.0)
+                            .wrap(),
+                    ),
             )
             .child(el().h(2.0))
             .child(hairline(p))
             .child(el().h(2.0))
-            .child(section_label("JOIN A VAULT FROM ANOTHER COMPUTER", p))
+            .child(section_label("JOIN A COMPUTER THAT IS HOSTING", p))
             .child(
                 row()
                     .w_full()
@@ -3692,101 +3972,59 @@ fn sync_setup_card(s: &App, p: &Pal) -> El {
                     .items_center()
                     .child(code_input)
                     .child(sync_ghost_button(
-                        "sync-join",
-                        "Join vault",
+                        "sync-direct-join",
+                        "Join host",
                         p.primary_hi,
-                        |s: &mut App, _: &mut Tx| s.sync_join(),
+                        |s: &mut App, _: &mut Tx| s.sync_join_direct(),
                         p,
                     )),
             )
             .child(
-                text("Enter the same cloud folder path on both computers, then paste the pairing code.")
+                text("Paste the pairing code from the host computer. Sync runs automatically every few seconds while both Widetok apps are open.")
                     .font(st_caption())
                     .color(p.text_muted)
                     .wrap(),
             )
             .child(sync_status_line(s, p))
             .child(
-                row().pt(4.0).child(sync_ghost_button(
-                    "sync-mode-toggle",
-                    "Use direct sync instead",
-                    p.text_secondary,
-                    |s: &mut App, _: &mut Tx| {
-                        s.show_folder_sync = false;
-                        s.sync_error = None;
-                    },
-                    p,
-                )),
-            );
+                row()
+                    .pt(4.0)
+                    .gap(4.0)
+                    .flex_wrap()
+                    .child(sync_ghost_button(
+                        "sync-mode-telegram",
+                        "Use Telegram instead",
+                        p.text_secondary,
+                        |s: &mut App, _: &mut Tx| {
+                            s.sync_mode = SyncMode::Telegram;
+                            s.sync_error = None;
+                        },
+                        p,
+                    ))
+                    .child(sync_ghost_button(
+                        "sync-mode-toggle",
+                        "Use a cloud folder instead",
+                        p.text_secondary,
+                        |s: &mut App, _: &mut Tx| {
+                            s.sync_mode = SyncMode::Folder;
+                            s.sync_error = None;
+                        },
+                        p,
+                    )),
+            ),
     }
+}
 
-    card("sync-setup", p.primary, p)
-        .gap(10.0)
-        .child(card_header(
-            "Share usage across your computers",
-            "No cloud drive needed. Host the vault on your main computer, then paste its pairing code on the other one. Works over the same Wi-Fi, or over Tailscale when you're away from home.",
-            p,
-        ))
-        .child(el().h(4.0))
-        .child(section_label("THIS IS MY MAIN COMPUTER", p))
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .items_center()
-                .flex_wrap()
-                .child(sync_primary_button(
-                    "sync-host",
-                    "Host vault on this computer",
-                    |s: &mut App, _: &mut Tx| s.sync_host(),
-                    p,
-                ))
-                .child(
-                    text("Stays online while Widetok is open. You'll get a pairing code to paste on the other computer.")
-                        .font(st_caption())
-                        .color(p.text_muted)
-                        .grow(1.0)
-                        .min_w(180.0)
-                        .wrap(),
-                ),
-        )
-        .child(el().h(2.0))
-        .child(hairline(p))
-        .child(el().h(2.0))
-        .child(section_label("JOIN A COMPUTER THAT IS HOSTING", p))
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(code_input)
-                .child(sync_ghost_button(
-                    "sync-direct-join",
-                    "Join host",
-                    p.primary_hi,
-                    |s: &mut App, _: &mut Tx| s.sync_join_direct(),
-                    p,
-                )),
-        )
-        .child(
-            text("Paste the pairing code from the host computer. Sync runs automatically every few seconds while both Widetok apps are open.")
-                .font(st_caption())
-                .color(p.text_muted)
-                .wrap(),
-        )
-        .child(sync_status_line(s, p))
-        .child(
-            row().pt(4.0).child(sync_ghost_button(
-                "sync-mode-toggle",
-                "Use a cloud folder instead",
-                p.text_secondary,
-                |s: &mut App, _: &mut Tx| {
-                    s.show_folder_sync = true;
-                    s.sync_error = None;
-                },
-                p,
-            )),
-        )
+/// Break a long pairing code into display lines; parsers ignore whitespace.
+fn break_code(code: &str) -> String {
+    let mut out = String::with_capacity(code.len() + code.len() / 64 + 1);
+    for (i, ch) in code.chars().enumerate() {
+        if i > 0 && i % 64 == 0 {
+            out.push('\n');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
@@ -3797,8 +4035,10 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
         .unwrap_or_else(wt_store::hostname);
     let code = sync::connect_code(cfg).unwrap_or_default();
     let copy_code = code.clone();
+    let shown_code = break_code(&code);
     let short_id: String = cfg.vault_id.chars().take(8).collect();
-    let direct = cfg.role != SyncRole::Folder;
+    let direct = matches!(cfg.role, SyncRole::Host | SyncRole::Client);
+    let telegram = cfg.role == SyncRole::Telegram;
     let (title, subtitle) = match cfg.role {
         SyncRole::Host => (
             "Hosting this vault",
@@ -3811,6 +4051,10 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
         SyncRole::Folder => (
             "Vault connected",
             "Usage from every device on this vault is merged into this app after each sync.",
+        ),
+        SyncRole::Telegram => (
+            "Synced through Telegram",
+            "Encrypted frames live as documents in your private channel. Widetok checks it automatically every few seconds while this app is open.",
         ),
     };
     let mut c = card("sync-connected", p.positive, p)
@@ -3843,6 +4087,7 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                             SyncRole::Host => "Direct · this computer hosts",
                             SyncRole::Client => "Direct · joins a host",
                             SyncRole::Folder => "Cloud folder",
+                            SyncRole::Telegram => "Telegram channel",
                         })
                         .font(TextStyle::new(13.0, 600.0))
                         .color(p.text)
@@ -3857,6 +4102,18 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                 .child(section_label("HOST ADDRESSES", p))
                 .child(
                     text(cfg.hub_urls.join("\n"))
+                        .font(st_mono(12.0, 500.0))
+                        .color(p.text_secondary)
+                        .wrap()
+                        .selectable(true),
+                )
+        } else if telegram {
+            col()
+                .w_full()
+                .gap(3.0)
+                .child(section_label("TELEGRAM CHANNEL", p))
+                .child(
+                    text(cfg.telegram_chat.clone())
                         .font(st_mono(12.0, 500.0))
                         .color(p.text_secondary)
                         .wrap()
@@ -3923,6 +4180,8 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                 .child(
                     text(if direct {
                         "On your other computer open Sync → Join a computer that is hosting and paste this code. Anyone with this code can read this vault, so keep it between your devices."
+                    } else if telegram {
+                        "On your other computer open Sync → Use Telegram instead → Join with code and paste this. It includes the bot and channel, so keep it between your devices."
                     } else {
                         "Paste this on your other computer under Sync → Join vault. Anyone with this code can read this vault, so keep it between your devices."
                     })
@@ -3936,7 +4195,7 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                         .gap(10.0)
                         .items_center()
                         .child(
-                            text(code)
+                            text(shown_code)
                                 .key("sync-code-value")
                                 .font(st_mono(11.5, 500.0))
                                 .color(p.text)
@@ -4129,7 +4388,7 @@ fn placeholder(
         )
 }
 
-fn content_el(s: &App, p: &Pal) -> El {
+fn content_el(s: &App, p: &Pal, narrow: bool) -> El {
     let report = s.report_current();
     let body = match report {
         None => match &s.error {
@@ -4165,7 +4424,7 @@ fn content_el(s: &App, p: &Pal) -> El {
             p,
         ),
         Some(r) => match s.tab {
-            Tab::Overview => overview(r, s, p),
+            Tab::Overview => overview(r, s, p, narrow),
             Tab::Agents => breakdown_tab(
                 "tab-agents",
                 "tab-chart-agents",
@@ -4228,6 +4487,8 @@ fn content_el(s: &App, p: &Pal) -> El {
 
 fn view(s: &App, cx: &mut Cx<App>) -> El {
     let p = s.theme.pal();
+    // Half-screen windows: rail sidebar and stacked cards so nothing gets squeezed.
+    let narrow = cx.window_size().0 < 1180.0;
     let insets = cx.chrome_insets();
     // Clear the OS-drawn caption buttons (Windows, trailing) or traffic lights (macOS, leading).
     let leading = if insets.leading > 0.0 {
@@ -4258,14 +4519,14 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .child(content_el(s, &p)),
+                .child(content_el(s, &p, narrow)),
         );
     col()
         .key("app")
         .w_full()
         .h_full()
         .fill(p.bg)
-        .child(titlebar_el(s, &p, leading, trailing))
+        .child(titlebar_el(s, &p, leading, trailing, narrow))
         .child(hairline(&p))
         .child(
             row()
@@ -4273,7 +4534,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .items_stretch()
-                .child(sidebar_el(s, &p))
+                .child(sidebar_el(s, &p, narrow))
                 .child(el().w(1.0).h_full().fill(p.border_soft))
                 .child(main),
         )
@@ -4282,6 +4543,14 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 // ---------------------------------------------------------------------------
 // Scenes for headless snapshots
 // ---------------------------------------------------------------------------
+
+fn scene_overview(_s: &mut App) {}
+
+fn scene_sync_telegram(s: &mut App) {
+    s.tab = Tab::Sync;
+    s.sync = None;
+    s.sync_mode = SyncMode::Telegram;
+}
 
 fn scene_noir(s: &mut App) {
     s.theme = ThemeId::Noir;
@@ -4352,6 +4621,8 @@ fn scene_sync_on(s: &mut App) {
             "http://100.101.102.103:47821".to_string(),
             "http://192.168.1.42:47821".to_string(),
         ],
+        telegram_token: String::new(),
+        telegram_chat: String::new(),
     });
     s.show_code = true;
     s.sync_last = Some(SyncOutcome {
@@ -4372,6 +4643,8 @@ fn main() {
         fonts: FONT_FILES,
         families: FONT_FAMILIES,
         scenes: &[
+            ("overview", scene_overview),
+            ("sync-telegram", scene_sync_telegram),
             ("noir", scene_noir),
             ("agents", scene_agents),
             ("models", scene_models),
@@ -4388,6 +4661,7 @@ fn main() {
         ],
         setup: Some(setup),
         poll: Some(poll),
+        min_size: Some((900.0, 680.0)),
         ..AppSpec::new("Widetok", (1280.0, 860.0), init, view)
     };
     // App-drawn titlebar: Rune keeps native resize/Aero Snap/window menu, and draws
@@ -4588,8 +4862,10 @@ mod tests {
             sync_error: None,
             sync_folder: TextEdit::default(),
             sync_code_input: TextEdit::default(),
+            sync_token: TextEdit::default(),
+            sync_chat: TextEdit::default(),
             show_code: false,
-            show_folder_sync: false,
+            sync_mode: SyncMode::Direct,
         };
         (app, job_rx, msg_tx)
     }
@@ -4931,6 +5207,22 @@ mod tests {
                 "http://100.101.102.103:47821".to_string(),
                 "http://192.168.1.42:47821".to_string(),
             ],
+            telegram_token: String::new(),
+            telegram_chat: String::new(),
+        }
+    }
+
+    fn sync_cfg_telegram() -> SyncConfig {
+        SyncConfig {
+            folder: Path::new("C:\\Users\\You\\AppData\\Roaming\\Widetok\\vaults\\b1b2")
+                .to_path_buf(),
+            vault_id: "b1b2c3d4e5f60718293a4b5c6d7e8f90".to_string(),
+            key: "A".repeat(43),
+            role: SyncRole::Telegram,
+            port: 0,
+            hub_urls: Vec::new(),
+            telegram_token: "123456789:AAFakeTokenForTests".to_string(),
+            telegram_chat: "-1001234567890".to_string(),
         }
     }
 
@@ -5021,14 +5313,22 @@ mod tests {
         let mut rt = Runtime::new(app, view, (1280.0, 1000.0), env());
         rt.frame(0.0);
         rt.click("sync-mode-toggle");
-        assert!(rt.state.show_folder_sync);
+        assert!(rt.state.sync_mode == SyncMode::Folder);
         rt.invalidate();
         rt.frame(0.016);
         assert!(rt.presented("sync-folder").is_some());
         assert!(rt.presented("sync-create").is_some());
         assert!(rt.presented("sync-join").is_some());
+        rt.click("sync-mode-telegram");
+        assert!(rt.state.sync_mode == SyncMode::Telegram);
+        rt.invalidate();
+        rt.frame(0.024);
+        assert!(rt.presented("sync-telegram-token").is_some());
+        assert!(rt.presented("sync-telegram-chat").is_some());
+        assert!(rt.presented("sync-telegram-create").is_some());
+        assert!(rt.presented("sync-telegram-join").is_some());
         rt.click("sync-mode-toggle");
-        assert!(!rt.state.show_folder_sync);
+        assert!(rt.state.sync_mode == SyncMode::Direct);
         rt.invalidate();
         rt.frame(0.032);
         rt.click("sync-direct-join");
@@ -5039,6 +5339,53 @@ mod tests {
             }) => assert_eq!(code, "V1RVMdirectcode"),
             _ => panic!("expected a JoinDirect sync job"),
         }
+    }
+
+    #[test]
+    fn sync_setup_telegram_creates_and_joins_with_code() {
+        let (mut app, jobs, msgs) = test_app(fixture(30, 7152));
+        app.tab = Tab::Sync;
+        app.sync_mode = SyncMode::Telegram;
+        app.sync_token = TextEdit::new("123456789:AAFakeTokenForTests");
+        app.sync_chat = TextEdit::new("-1001234567890");
+        let mut rt = Runtime::new(app, view, (1280.0, 1000.0), env());
+        rt.frame(0.0);
+        rt.click("sync-telegram-create");
+        assert!(rt.state.sync_busy);
+        match jobs.try_recv() {
+            Ok(Job::Sync {
+                action: SyncAction::TelegramCreate { token, chat },
+                ..
+            }) => {
+                assert_eq!(token, "123456789:AAFakeTokenForTests");
+                assert_eq!(chat, "-1001234567890");
+            }
+            _ => panic!("expected a TelegramCreate sync job"),
+        }
+        let cfg = sync_cfg_telegram();
+        let code = sync::connect_code(&cfg).unwrap();
+        let parsed = sync::join_from_code(&code).unwrap();
+        assert_eq!(parsed.role, SyncRole::Telegram);
+        assert_eq!(parsed.telegram_chat, cfg.telegram_chat);
+        msgs.send(Msg::Synced(Box::new(SyncUpdate {
+            config: Some(cfg.clone()),
+            outcome: Some(SyncOutcome {
+                exported_records: 3,
+                imported_records: 4,
+                devices: 1,
+                ..Default::default()
+            }),
+            error: None,
+        })))
+        .unwrap();
+        assert!(rt.state.drain());
+        assert!(rt.state.sync.is_some());
+        assert!(rt.state.show_code);
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(rt.presented("sync-connected").is_some());
+        assert!(rt.presented("sync-code-value").is_some());
+        assert!(rt.presented("sync-toggle-code").is_some());
     }
 
     #[test]
