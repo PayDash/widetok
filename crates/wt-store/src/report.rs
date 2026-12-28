@@ -209,7 +209,7 @@ fn breakdown(
 ) -> Vec<Row> {
     let mut values = Vec::new();
     let where_sql = scope("usage", filter, from_ms, to_ms, &mut values);
-    let sql = format!("{select} FROM usage WHERE {where_sql} ORDER BY 2 DESC LIMIT 12");
+    let sql = format!("{select} FROM usage WHERE {where_sql} GROUP BY 1 ORDER BY 2 DESC LIMIT 12");
     let Ok(mut stmt) = store.conn().prepare(&sql) else {
         return Vec::new();
     };
@@ -504,5 +504,64 @@ impl Store {
             })
         });
         rows.map(|it| it.flatten().collect()).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wt_core::{Pricing, UsageRecord};
+
+    fn rec(id: &str, agent: &'static str, project: &str, model: &str, ts_ms: i64) -> UsageRecord {
+        UsageRecord {
+            id: id.to_string(),
+            agent,
+            session_id: format!("ses-{id}"),
+            turn_key: format!("turn-{id}"),
+            ts_ms,
+            project_path: Some(project.to_string()),
+            model_raw: model.to_string(),
+            input: 1_000,
+            output: 100,
+            cache_read: 0,
+            cache_write: 0,
+            reasoning: 0,
+            reported_cost_micros: Some(2_000),
+            tools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn breakdowns_group_by_each_distinct_value() {
+        let dir = std::env::temp_dir().join(format!("wt-report-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("report.db");
+        let _ = std::fs::remove_file(&db);
+        let mut store = Store::open(&db).unwrap();
+        let now = now_ms();
+        let pricing = Pricing::bundled();
+        let codex = [rec("r1", "codex", "C:/work/Alpha", "gpt-a", now - 1_000)];
+        let opencode = [
+            rec("r2", "opencode", "C:/work/Beta", "glm-b", now - 2_000),
+            rec("r3", "opencode", "C:/work/Beta", "glm-b", now - 3_000),
+        ];
+        assert_eq!(store.apply_records("codex", &codex, &pricing).unwrap(), 1);
+        assert_eq!(
+            store
+                .apply_records("opencode", &opencode, &pricing)
+                .unwrap(),
+            2
+        );
+        let report = store.report_query(&Query::days(30)).unwrap();
+        assert_eq!(report.agents.len(), 2);
+        assert_eq!(report.models.len(), 2);
+        assert_eq!(report.projects.len(), 2);
+        let labels: Vec<&str> = report.projects.iter().map(|p| p.name.as_str()).collect();
+        assert!(labels.contains(&"Beta"), "{labels:?}");
+        assert!(labels.contains(&"Alpha"), "{labels:?}");
+        let beta = report.projects.iter().find(|p| p.name == "Beta").unwrap();
+        assert_eq!(beta.calls, 2);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

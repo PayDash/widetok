@@ -104,11 +104,13 @@ pub fn first_word(cmd: &str) -> Option<&str> {
 /// local display label (last path segment).
 pub fn project_key(path: &str) -> Option<(String, String)> {
     let norm = path.trim().replace('\\', "/");
-    let lowered = norm.trim_end_matches('/').to_ascii_lowercase();
-    if lowered.is_empty() {
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() {
         return None;
     }
-    let label = lowered.rsplit('/').next().unwrap_or(&lowered).to_string();
+    let lowered = trimmed.to_ascii_lowercase();
+    // Display label keeps the folder's original casing; the id stays case-insensitive.
+    let label = trimmed.rsplit('/').next().unwrap_or(trimmed).to_string();
     Some((record_id(&["project", &lowered]), label))
 }
 
@@ -183,8 +185,9 @@ mod tests {
     fn project_key_normalizes_slashes_and_case() {
         let a = project_key("C:\\Users\\Me\\Repo\\").unwrap();
         let b = project_key("c:/users/me/repo").unwrap();
-        assert_eq!(a, b);
-        assert_eq!(a.1, "repo");
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, "Repo");
+        assert_eq!(b.1, "repo");
     }
 
     #[test]

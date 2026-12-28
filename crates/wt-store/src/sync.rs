@@ -697,7 +697,10 @@ impl Store {
                 )
                 .map_err(|e| e.to_string())?;
             let mut ins_project = tx
-                .prepare("INSERT OR IGNORE INTO projects(project_id, label) VALUES (?1, ?2)")
+                .prepare(
+                    "INSERT INTO projects(project_id, label) VALUES (?1, ?2)
+                     ON CONFLICT(project_id) DO UPDATE SET label = excluded.label",
+                )
                 .map_err(|e| e.to_string())?;
             let mut ins_tool = tx
                 .prepare(
@@ -731,15 +734,15 @@ impl Store {
                         bounded(&rec.cost_source, 16),
                     ])
                     .map_err(|e| e.to_string())?;
-                if changed == 0 {
-                    continue;
-                }
-                inserted += 1;
                 if let (Some(id), Some(label)) = (&rec.project_id, &rec.project_label) {
                     ins_project
                         .execute(params![bounded(id, 64), bounded(label, 120)])
                         .map_err(|e| e.to_string())?;
                 }
+                if changed == 0 {
+                    continue;
+                }
+                inserted += 1;
                 for (ord, tool) in rec.tools.iter().take(256).enumerate() {
                     ins_tool
                         .execute(params![

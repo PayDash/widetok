@@ -16,7 +16,7 @@ pub trait Parser: Send + Sync {
     fn id(&self) -> &'static str;
     /// Bump when parsing logic changes; the store invalidates checkpoints.
     fn version(&self) -> u32 {
-        1
+        2
     }
     /// Source files/databases currently present on disk.
     fn files(&self) -> Vec<PathBuf>;

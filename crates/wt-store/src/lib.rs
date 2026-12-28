@@ -369,17 +369,18 @@ impl Store {
                     ],
                 )
                 .map_err(|e| e.to_string())?;
-            if changed == 0 {
-                continue;
-            }
-            inserted += 1;
             if let (Some(id), Some(label)) = (project_id, label) {
                 tx.execute(
-                    "INSERT OR IGNORE INTO projects(project_id, label) VALUES (?1, ?2)",
+                    "INSERT INTO projects(project_id, label) VALUES (?1, ?2)
+                     ON CONFLICT(project_id) DO UPDATE SET label = excluded.label",
                     params![id, label],
                 )
                 .map_err(|e| e.to_string())?;
             }
+            if changed == 0 {
+                continue;
+            }
+            inserted += 1;
             for (ord, (tool, count)) in wt_core::ToolUse::dedupe(rec.tools.clone())
                 .into_iter()
                 .enumerate()
