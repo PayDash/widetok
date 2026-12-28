@@ -2,6 +2,10 @@
 //! One worker thread owns SQLite; the UI thread only ever holds a `Report`
 //! snapshot, so the frame loop does no I/O.
 
+// Release builds are GUI-subsystem binaries: double-clicking must not spawn a
+// Windows Terminal console next to the window. Debug builds keep the console.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod theme;
 
 use chrono::{DateTime, Local, NaiveDate};
