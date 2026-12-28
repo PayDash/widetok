@@ -21,8 +21,10 @@ jobs:
         run: |
           $stage = "dist/widetok-windows-x64"
           New-Item -ItemType Directory $stage | Out-Null
+          # Windows paths are case-insensitive: keep the CLI name distinct from Widetok.exe.
           Copy-Item target/release/widetok-app.exe "$stage/Widetok.exe"
-          Copy-Item target/release/widetok.exe "$stage/widetok.exe"
+          Copy-Item target/release/widetok.exe "$stage/widetok-cli.exe"
+          if ((Get-Item "$stage/Widetok.exe").Length -lt 20MB) { throw "Widetok.exe is too small; app binary was overwritten" }
           Copy-Item README.md, LICENSE, NOTICE $stage
           Compress-Archive -Path $stage -DestinationPath dist/widetok-windows-x64.zip
       - uses: actions/upload-artifact@v4
@@ -48,8 +50,11 @@ jobs:
           echo "building on $arch ($(rustc -vV | grep host)) version $version"
           app="dist/dmg/Widetok.app"
           mkdir -p "$app/Contents/MacOS" dist/dmg
+          # Default APFS is case-insensitive: keep the CLI name distinct from Widetok.
           cp target/release/widetok-app "$app/Contents/MacOS/Widetok"
-          cp target/release/widetok "$app/Contents/MacOS/widetok"
+          cp target/release/widetok "$app/Contents/MacOS/widetok-cli"
+          # Guard against a case-insensitive overwrite of the app binary.
+          test "$(stat -f%z "$app/Contents/MacOS/Widetok")" -gt 20000000
           cp LICENSE NOTICE "$app/Contents/MacOS/"
           cat > "$app/Contents/Info.plist" <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>

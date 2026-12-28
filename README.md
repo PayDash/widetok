@@ -13,8 +13,8 @@ cargo run -p wt-app                    # desktop dashboard
 
 Prebuilt binaries come from tagged releases (`v*`), built by `.github/workflows/release.yml`:
 
-- `widetok-windows-x64.zip` – `Widetok.exe` (dashboard), `widetok.exe` (CLI), README/LICENSE/NOTICE.
-- `widetok-macos-<arch>.dmg` – `Widetok.app` (dashboard, CLI at `Widetok.app/Contents/MacOS/widetok`) and an Applications shortcut. The build is ad-hoc signed only: right-click → Open the first time, or `xattr -dr com.apple.quarantine /Applications/Widetok.app`.
+- `widetok-windows-x64.zip` – `Widetok.exe` (dashboard), `widetok-cli.exe` (CLI), README/LICENSE/NOTICE.
+- `widetok-macos-<arch>.dmg` – `Widetok.app` (dashboard, CLI at `Widetok.app/Contents/MacOS/widetok-cli`) and an Applications shortcut. The build is ad-hoc signed only: right-click → Open the first time, or `xattr -dr com.apple.quarantine /Applications/Widetok.app`.
 
 `wt-cli` commands: `scan [--full]`, `overview|daily|agents|models|projects|tools|sessions [--days N] [--json]`, `export --json`, `pricing update|show`, `paths`. The first CLI argument defaults to `overview`.
 
