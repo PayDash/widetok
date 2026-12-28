@@ -5,7 +5,7 @@
 use crate::{Parser, f, home, parse_json, s, u};
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
-use wt_core::{ToolKind, ToolUse, UsageRecord, record_id};
+use wt_core::{ToolUse, UsageRecord, record_id};
 
 pub struct OpenCode;
 
@@ -88,8 +88,9 @@ impl OpenCode {
             .map_err(|e| format!("session_message: {e}"))?;
 
         let mut out = Vec::new();
-        for row in rows.flatten() {
-            let (mid, sid, created, data_raw, dir) = row;
+        for row in rows {
+            let (mid, sid, created, data_raw, dir) =
+                row.map_err(|e| format!("message row: {e}"))?;
             let Some(d) = parse_json(&data_raw) else {
                 continue;
             };
@@ -168,8 +169,8 @@ impl OpenCode {
             })
             .map_err(|e| format!("message: {e}"))?;
         let mut out = Vec::new();
-        for row in rows.flatten() {
-            let (mid, sid, raw) = row;
+        for row in rows {
+            let (mid, sid, raw) = row.map_err(|e| format!("message row: {e}"))?;
             let Some(d) = parse_json(&raw) else { continue };
             if s(d.get("role")) != "assistant" {
                 continue;
@@ -215,7 +216,6 @@ impl OpenCode {
                 tools: Vec::new(),
             });
         }
-        let _ = ToolKind::Tool;
         Ok(out)
     }
 }
@@ -241,8 +241,6 @@ mod tests {
             .unwrap();
         }
         let p = OpenCode;
-        let files = p.files();
-        let _ = files;
         let recs = p.parse(&db).unwrap();
         assert_eq!(recs.len(), 1);
         let r = &recs[0];

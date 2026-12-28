@@ -1,10 +1,10 @@
 //! Aggregated report used by both the CLI and the desktop app. Everything here
 //! is bounded: fixed periods, top-N lists, recent sessions.
 
-use crate::{Store, now_ms};
-use chrono::{Duration, Local};
-use rusqlite::params_from_iter;
+use crate::Store;
+use chrono::{Days, Local, NaiveDate, TimeZone};
 use rusqlite::types::Value;
+use rusqlite::{Row as SqlRow, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -59,6 +59,24 @@ pub struct SessionRow {
     pub tokens: u64,
     pub cost_micros: i64,
     pub calls: u64,
+}
+
+pub const SESSION_PAGE_SIZE: usize = 14;
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionPage {
+    pub rows: Vec<SessionRow>,
+    pub total: usize,
+    pub costs: Vec<Vec<SessionCost>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionCost {
+    pub model: String,
+    pub tokens: u64,
+    pub calls: u64,
+    pub cost_micros: i64,
+    pub unpriced: u64,
 }
 
 /// Active report filters. `device` is a device id (`None` = every device).
@@ -129,6 +147,8 @@ pub struct Report {
     pub tools: Vec<ToolRow>,
     pub daily: Vec<DayPoint>,
     pub sessions: Vec<SessionRow>,
+    #[serde(default)]
+    pub session_count: usize,
     pub facets: Facets,
 }
 
@@ -141,7 +161,22 @@ impl Report {
     }
 }
 
-const TOKEN_SUM: &str = "(input + output + cache_read + cache_write)";
+// Group synced records in the viewer's time zone, regardless of their origin.
+const LOCAL_DAY: &str = "date(ts_ms / 1000.0, 'unixepoch', 'localtime')";
+
+pub(crate) fn start_of_day(date: NaiveDate) -> Result<i64, String> {
+    let midnight = date.and_hms_opt(0, 0, 0).unwrap();
+    // Some time zones skip midnight during a clock change.
+    (0..1440)
+        .find_map(|minute| {
+            let time = midnight + chrono::Duration::minutes(minute);
+            Local.from_local_datetime(&time).earliest()
+        })
+        .map(|dt| dt.timestamp_millis())
+        .ok_or_else(|| format!("No local time on {date}"))
+}
+
+pub(crate) const TOKEN_SUM: &str = "(input + output + cache_read + cache_write)";
 
 /// Builds the scoped WHERE clause in one placeholder order; values are appended
 /// to `out` in the same order they appear in the returned SQL.
@@ -176,7 +211,7 @@ fn totals(store: &Store, filter: &Filter, from_ms: i64, to_ms: i64) -> Result<To
             &format!(
                 "SELECT COALESCE(SUM({TOKEN_SUM}),0), COALESCE(SUM(cost_micros),0), COUNT(*),
                         COALESCE(SUM(input),0), COALESCE(SUM(output),0), COALESCE(SUM(cache_read),0),
-                        COALESCE(SUM(cache_write),0), COALESCE(SUM(reasoning),0), COUNT(DISTINCT day),
+                        COALESCE(SUM(cache_write),0), COALESCE(SUM(reasoning),0), COUNT(DISTINCT {LOCAL_DAY}),
                         COALESCE(SUM(CASE WHEN cost_source='unpriced' THEN 1 ELSE 0 END),0)
                  FROM usage WHERE {where_sql}"
             ),
@@ -199,6 +234,19 @@ fn totals(store: &Store, filter: &Filter, from_ms: i64, to_ms: i64) -> Result<To
         .map_err(|e| e.to_string())
 }
 
+fn query_rows<T>(
+    store: &Store,
+    sql: &str,
+    values: &[Value],
+    map: impl FnMut(&SqlRow<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, String> {
+    let mut stmt = store.conn().prepare(sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params_from_iter(values), map)
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
 fn breakdown(
     store: &Store,
     select: &str,
@@ -206,14 +254,11 @@ fn breakdown(
     from_ms: i64,
     to_ms: i64,
     total_tokens: u64,
-) -> Vec<Row> {
+) -> Result<Vec<Row>, String> {
     let mut values = Vec::new();
     let where_sql = scope("usage", filter, from_ms, to_ms, &mut values);
     let sql = format!("{select} FROM usage WHERE {where_sql} GROUP BY 1 ORDER BY 2 DESC LIMIT 12");
-    let Ok(mut stmt) = store.conn().prepare(&sql) else {
-        return Vec::new();
-    };
-    let rows = stmt.query_map(params_from_iter(values.iter()), |r| {
+    let rows = query_rows(store, &sql, &values, |r| {
         Ok(Row {
             name: r.get(0)?,
             tokens: r.get(1)?,
@@ -222,8 +267,8 @@ fn breakdown(
             share: 0.0,
         })
     });
-    let Ok(rows) = rows else { return Vec::new() };
-    rows.flatten()
+    Ok(rows?
+        .into_iter()
         .map(|mut row| {
             row.share = if total_tokens > 0 {
                 row.tokens as f64 / total_tokens as f64
@@ -232,7 +277,7 @@ fn breakdown(
             };
             row
         })
-        .collect()
+        .collect())
 }
 
 impl Store {
@@ -250,9 +295,17 @@ impl Store {
             device: query.device.clone(),
             agent: query.agent.clone(),
         };
-        let now = now_ms();
-        let from_ms = now - i64::from(days) * 86_400_000;
-        let prev_from = from_ms - i64::from(days) * 86_400_000;
+        let now = Local::now();
+        let today = now.date_naive();
+        let now = now.timestamp_millis();
+        let first = today - Days::new(u64::from(days - 1));
+        let from_ms = start_of_day(first)?;
+        let prev_from = start_of_day(first - Days::new(u64::from(days)))?;
+        // Keep all panels on one SQLite snapshot even during a concurrent scan.
+        let snapshot = self
+            .conn()
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
         let t = totals(self, &filter, from_ms, now + 1)?;
         let prev = totals(self, &filter, prev_from, from_ms)?;
 
@@ -263,7 +316,7 @@ impl Store {
             from_ms,
             now + 1,
             t.tokens,
-        );
+        )?;
         let models = breakdown(
             self,
             &format!("SELECT model, SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*)"),
@@ -271,7 +324,7 @@ impl Store {
             from_ms,
             now + 1,
             t.tokens,
-        );
+        )?;
         let projects = breakdown(
             self,
             &format!(
@@ -282,24 +335,20 @@ impl Store {
             from_ms,
             now + 1,
             t.tokens,
-        );
+        )?;
 
-        let devices = self.devices_breakdown(&filter, from_ms, now + 1, t.tokens);
-        let tools = self.top_tools(&filter, from_ms, now + 1, 12);
-        let daily = self.daily(days, &filter, from_ms, now + 1);
-        let sessions = self.recent_sessions(&filter, from_ms, now + 1, 14);
-        let facets = self.facets(from_ms, now + 1);
+        let devices = self.devices_breakdown(&filter, from_ms, now + 1, t.tokens)?;
+        let tools = self.top_tools(&filter, from_ms, now + 1, 12)?;
+        let daily = self.daily(first, days, &filter, from_ms, now + 1)?;
+        let sessions = self.session_rows(&filter, from_ms, now + 1, "", 0, false)?;
+        let facets = self.facets(from_ms, now + 1)?;
 
-        let to_day = Local::now().format("%Y-%m-%d").to_string();
-        let from_day = (Local::now() - Duration::days(i64::from(days) - 1))
-            .format("%Y-%m-%d")
-            .to_string();
-
+        snapshot.commit().map_err(|e| e.to_string())?;
         Ok(Report {
             generated_at_ms: now,
             days,
-            from_day,
-            to_day,
+            from_day: first.to_string(),
+            to_day: today.to_string(),
             filter,
             totals: t,
             prev,
@@ -309,7 +358,8 @@ impl Store {
             devices,
             tools,
             daily,
-            sessions,
+            session_count: sessions.total,
+            sessions: sessions.rows,
             facets,
         })
     }
@@ -320,7 +370,7 @@ impl Store {
         from_ms: i64,
         to_ms: i64,
         total_tokens: u64,
-    ) -> Vec<DeviceRow> {
+    ) -> Result<Vec<DeviceRow>, String> {
         let mut values = Vec::new();
         let where_sql = scope("u", filter, from_ms, to_ms, &mut values);
         let sql = format!(
@@ -331,10 +381,7 @@ impl Store {
              GROUP BY u.device_id ORDER BY 5 DESC LIMIT 16",
             "(u.input + u.output + u.cache_read + u.cache_write)"
         );
-        let Ok(mut stmt) = self.conn().prepare(&sql) else {
-            return Vec::new();
-        };
-        let rows = stmt.query_map(params_from_iter(values.iter()), |r| {
+        let rows = query_rows(self, &sql, &values, |r| {
             Ok(DeviceRow {
                 device_id: r.get(0)?,
                 name: r.get(1)?,
@@ -347,8 +394,8 @@ impl Store {
                 last_ts_ms: r.get(7)?,
             })
         });
-        let Ok(rows) = rows else { return Vec::new() };
-        rows.flatten()
+        Ok(rows?
+            .into_iter()
             .map(|mut row| {
                 row.share = if total_tokens > 0 {
                     row.tokens as f64 / total_tokens as f64
@@ -357,50 +404,44 @@ impl Store {
                 };
                 row
             })
-            .collect()
+            .collect())
     }
 
-    fn facets(&self, from_ms: i64, to_ms: i64) -> Facets {
-        let agents = self
-            .conn()
-            .prepare(&format!(
+    fn facets(&self, from_ms: i64, to_ms: i64) -> Result<Facets, String> {
+        let agents = query_rows(
+            self,
+            &format!(
                 "SELECT agent FROM usage WHERE ts_ms >= ?1 AND ts_ms < ?2
                      GROUP BY agent ORDER BY SUM({TOKEN_SUM}) DESC LIMIT 12"
-            ))
-            .ok()
-            .and_then(|mut stmt| {
-                let rows = stmt
-                    .query_map([from_ms, to_ms], |r| r.get::<_, String>(0))
-                    .ok()?;
-                Some(rows.flatten().collect::<Vec<_>>())
-            })
-            .unwrap_or_default();
-        let devices = self
-            .conn()
-            .prepare(
-                "SELECT device_id, name, platform, is_local, last_seen_ms FROM devices
-                 ORDER BY is_local DESC, last_seen_ms DESC LIMIT 16",
-            )
-            .ok()
-            .and_then(|mut stmt| {
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok(DeviceInfo {
-                            device_id: r.get(0)?,
-                            name: r.get(1)?,
-                            platform: r.get(2)?,
-                            is_local: r.get::<_, i64>(3)? != 0,
-                            last_seen_ms: r.get(4)?,
-                        })
-                    })
-                    .ok()?;
-                Some(rows.flatten().collect::<Vec<_>>())
-            })
-            .unwrap_or_default();
-        Facets { agents, devices }
+            ),
+            &[from_ms.into(), to_ms.into()],
+            |r| r.get(0),
+        )?;
+        let devices = query_rows(
+            self,
+            "SELECT device_id, name, platform, is_local, last_seen_ms FROM devices
+             ORDER BY is_local DESC, last_seen_ms DESC LIMIT 16",
+            &[],
+            |r| {
+                Ok(DeviceInfo {
+                    device_id: r.get(0)?,
+                    name: r.get(1)?,
+                    platform: r.get(2)?,
+                    is_local: r.get::<_, i64>(3)? != 0,
+                    last_seen_ms: r.get(4)?,
+                })
+            },
+        )?;
+        Ok(Facets { agents, devices })
     }
 
-    fn top_tools(&self, filter: &Filter, from_ms: i64, to_ms: i64, limit: usize) -> Vec<ToolRow> {
+    fn top_tools(
+        &self,
+        filter: &Filter,
+        from_ms: i64,
+        to_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<ToolRow>, String> {
         let mut values = Vec::new();
         let where_sql = scope("u", filter, from_ms, to_ms, &mut values);
         values.push(Value::Integer(limit as i64));
@@ -412,10 +453,7 @@ impl Store {
              GROUP BY t.kind, COALESCE(t.server, ''), t.name
              ORDER BY cost DESC, calls DESC LIMIT ?"
         );
-        let Ok(mut stmt) = self.conn().prepare(&sql) else {
-            return Vec::new();
-        };
-        let rows = stmt.query_map(params_from_iter(values.iter()), |r| {
+        query_rows(self, &sql, &values, |r| {
             Ok(ToolRow {
                 kind: r.get(0)?,
                 name: r.get(1)?,
@@ -424,39 +462,34 @@ impl Store {
                 turns: r.get(4)?,
                 cost_micros: r.get(5)?,
             })
-        });
-        rows.map(|it| it.flatten().collect()).unwrap_or_default()
+        })
     }
 
-    fn daily(&self, days: u32, filter: &Filter, from_ms: i64, to_ms: i64) -> Vec<DayPoint> {
+    fn daily(
+        &self,
+        first: NaiveDate,
+        days: u32,
+        filter: &Filter,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<Vec<DayPoint>, String> {
         let mut by_day: std::collections::HashMap<String, (u64, i64, u64)> =
             std::collections::HashMap::new();
         let mut values = Vec::new();
         let where_sql = scope("", filter, from_ms, to_ms, &mut values);
         let sql = format!(
-            "SELECT day, SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*) FROM usage
-             WHERE {where_sql} GROUP BY day ORDER BY day"
+            "SELECT {LOCAL_DAY}, SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*) FROM usage
+             WHERE {where_sql} GROUP BY 1"
         );
-        if let Ok(mut stmt) = self.conn().prepare(&sql)
-            && let Ok(rows) = stmt.query_map(params_from_iter(values.iter()), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, u64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, u64>(3)?,
-                ))
-            })
-        {
-            for (day, tokens, cost_micros, calls) in rows.flatten() {
-                by_day.insert(day, (tokens, cost_micros, calls));
-            }
+        let rows = query_rows(self, &sql, &values, |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        for (day, tokens, cost_micros, calls) in rows {
+            by_day.insert(day, (tokens, cost_micros, calls));
         }
-        (0..days)
-            .rev()
-            .map(|back| {
-                let day = (Local::now() - Duration::days(i64::from(back)))
-                    .format("%Y-%m-%d")
-                    .to_string();
+        Ok((0..days)
+            .map(|offset| {
+                let day = (first + Days::new(u64::from(offset))).to_string();
                 let (tokens, cost_micros, calls) = by_day.get(&day).copied().unwrap_or_default();
                 DayPoint {
                     day,
@@ -465,45 +498,113 @@ impl Store {
                     calls,
                 }
             })
-            .collect()
+            .collect())
     }
 
-    fn recent_sessions(
+    pub fn sessions_page(
+        &self,
+        query: &Query,
+        search: &str,
+        page: usize,
+    ) -> Result<SessionPage, String> {
+        let now = Local::now();
+        let days = query.days.clamp(1, 3650);
+        let first = now.date_naive() - Days::new(u64::from(days - 1));
+        let filter = Filter {
+            device: query.device.clone(),
+            agent: query.agent.clone(),
+        };
+        let snapshot = self
+            .conn()
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        let result = self.session_rows(
+            &filter,
+            start_of_day(first)?,
+            now.timestamp_millis() + 1,
+            search.trim(),
+            page,
+            true,
+        )?;
+        snapshot.commit().map_err(|e| e.to_string())?;
+        Ok(result)
+    }
+
+    fn session_rows(
         &self,
         filter: &Filter,
         from_ms: i64,
         to_ms: i64,
-        limit: usize,
-    ) -> Vec<SessionRow> {
+        search: &str,
+        page: usize,
+        details: bool,
+    ) -> Result<SessionPage, String> {
         let mut values = Vec::new();
-        let where_sql = scope("usage", filter, from_ms, to_ms, &mut values);
-        values.push(Value::Integer(limit as i64));
-        let sql = format!(
-            "SELECT usage.agent, usage.session_id,
-                    COALESCE((SELECT name FROM devices d WHERE d.device_id = usage.device_id), 'Unknown'),
-                    COALESCE(MAX((SELECT label FROM projects p WHERE p.project_id = usage.project_id)), ''),
-                    MAX(model), MAX(ts_ms), SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*)
-             FROM usage WHERE {where_sql}
-             GROUP BY usage.agent, usage.session_id, usage.device_id
-             ORDER BY MAX(ts_ms) DESC LIMIT ?"
+        let where_sql = scope("u", filter, from_ms, to_ms, &mut values);
+        values.push(search.to_string().into());
+        values.push((SESSION_PAGE_SIZE as i64).into());
+        values.push(
+            i64::try_from(page.saturating_mul(SESSION_PAGE_SIZE))
+                .unwrap_or(i64::MAX)
+                .into(),
         );
-        let Ok(mut stmt) = self.conn().prepare(&sql) else {
-            return Vec::new();
-        };
-        let rows = stmt.query_map(params_from_iter(values.iter()), |r| {
-            Ok(SessionRow {
-                agent: r.get(0)?,
-                session_id: r.get(1)?,
-                device: r.get(2)?,
-                project: r.get(3)?,
-                model: r.get(4)?,
-                ts_ms: r.get(5)?,
-                tokens: r.get(6)?,
-                cost_micros: r.get(7)?,
-                calls: r.get(8)?,
-            })
-        });
-        rows.map(|it| it.flatten().collect()).unwrap_or_default()
+        let sql = format!(
+            "WITH turns AS (
+                SELECT u.agent, u.session_id, u.device_id, COALESCE(d.name, 'Unknown') AS device,
+                       COALESCE(p.label, '') AS project, u.model, u.ts_ms, {TOKEN_SUM} AS tokens,
+                       u.cost_micros, ROW_NUMBER() OVER (
+                           PARTITION BY u.agent, u.session_id, u.device_id ORDER BY u.ts_ms DESC, u.id DESC
+                       ) AS latest
+                FROM usage u LEFT JOIN devices d ON d.device_id = u.device_id
+                LEFT JOIN projects p ON p.project_id = u.project_id
+                WHERE {where_sql}
+             ), sessions AS (
+                SELECT agent, session_id, device_id, device, MAX(ts_ms) AS last_used,
+                       MAX(CASE WHEN latest = 1 THEN project END) AS project,
+                       MAX(CASE WHEN latest = 1 THEN model END) AS model,
+                       SUM(tokens) AS tokens, SUM(cost_micros) AS cost, COUNT(*) AS calls
+                FROM turns GROUP BY agent, session_id, device_id
+                HAVING MAX(instr(lower(agent || ' ' || session_id || ' ' || device || ' ' ||
+                    project || ' ' || model), lower(?))) > 0
+             )
+             SELECT s.agent, s.session_id, s.device, s.project, s.model, s.last_used, s.tokens,
+                    s.cost, s.calls, COUNT(*) OVER (), s.device_id
+             FROM sessions s
+             ORDER BY s.last_used DESC, s.agent, s.device_id, s.session_id LIMIT ? OFFSET ?"
+        );
+        let rows = query_rows(self, &sql, &values, |r| {
+            Ok((
+                SessionRow {
+                    agent: r.get(0)?,
+                    session_id: r.get(1)?,
+                    device: r.get(2)?,
+                    project: r.get(3)?,
+                    model: r.get(4)?,
+                    ts_ms: r.get(5)?,
+                    tokens: r.get(6)?,
+                    cost_micros: r.get(7)?,
+                    calls: r.get(8)?,
+                },
+                r.get::<_, usize>(9)?,
+                r.get::<_, String>(10)?,
+            ))
+        })?;
+        let mut result = SessionPage::default();
+        for (row, total, device_id) in rows {
+            result.total = total;
+            if details {
+                let costs = query_rows(self, &format!(
+                    "SELECT model, SUM({TOKEN_SUM}), COUNT(*), SUM(cost_micros), SUM(cost_source = 'unpriced')
+                     FROM usage WHERE agent = ? AND session_id = ? AND device_id = ? AND ts_ms >= ? AND ts_ms < ?
+                     GROUP BY model ORDER BY 4 DESC, model"
+                ), &[row.agent.clone().into(),row.session_id.clone().into(),device_id.into(),from_ms.into(),to_ms.into()], |r| {
+                    Ok(SessionCost { model:r.get(0)?,tokens:r.get(1)?,calls:r.get(2)?,cost_micros:r.get(3)?,unpriced:r.get(4)? })
+                })?;
+                result.costs.push(costs);
+            }
+            result.rows.push(row);
+        }
+        Ok(result)
     }
 }
 
@@ -532,13 +633,115 @@ mod tests {
     }
 
     #[test]
+    fn sessions_search_pages_and_costs_use_the_whole_session() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let now = crate::now_ms();
+        let mut records = (0..20)
+            .map(|i| {
+                rec(
+                    &format!("id{i}"),
+                    "codex",
+                    "demo",
+                    "z-first",
+                    now - 2000 - i,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut later = rec("latest", "codex", "demo", "a-latest", now - 1000);
+        later.session_id = records[0].session_id.clone();
+        records.push(later);
+        store
+            .apply_records("codex", &records, &Pricing::bundled())
+            .unwrap();
+        let query = Query::days(7);
+        let report = store.report_query(&query).unwrap();
+        assert_eq!(report.session_count, 20);
+        assert_eq!(report.sessions.len(), SESSION_PAGE_SIZE);
+        assert_eq!(report.sessions[0].model, "a-latest");
+        let first = store.sessions_page(&query, "FIRST", 0).unwrap();
+        assert_eq!(first.total, 20);
+        assert_eq!(first.rows[0].calls, 2);
+        assert_eq!(first.costs[0].len(), 2);
+        assert_eq!(
+            first.costs[0]
+                .iter()
+                .map(|row| row.cost_micros)
+                .sum::<i64>(),
+            first.rows[0].cost_micros
+        );
+        assert_eq!(
+            store.sessions_page(&query, "demo", 1).unwrap().rows.len(),
+            6
+        );
+        assert_eq!(store.sessions_page(&query, "%", 0).unwrap().total, 0);
+        assert_eq!(
+            store
+                .sessions_page(
+                    &Query {
+                        agent: Some("pi".into()),
+                        ..query
+                    },
+                    "",
+                    0
+                )
+                .unwrap()
+                .total,
+            0
+        );
+    }
+
+    #[test]
+    fn new_prices_fill_only_missing_costs() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let now = crate::now_ms();
+        let mut missing = rec("missing", "codex", "demo", "gpt-6.2-sol", now);
+        missing.reported_cost_micros = None;
+        let reported = rec("reported", "codex", "demo", "gpt-6.2-sol", now);
+        let mut old = Pricing::bundled();
+        old.models.clear();
+        store
+            .apply_records("codex", &[missing, reported], &old)
+            .unwrap();
+        let prices = Pricing::bundled();
+        assert_eq!(store.update_prices(&prices, true).unwrap(), 1);
+        assert_eq!(store.update_prices(&prices, true).unwrap(), 0);
+        let report = store.report(1).unwrap();
+        assert_eq!(report.totals.unpriced_calls, 0);
+        assert_eq!(report.totals.cost_micros, 5_000);
+    }
+
+    #[test]
+    fn calendar_windows_match_daily_buckets_across_devices() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let first = Local::now().date_naive() - Days::new(1);
+        let boundary = start_of_day(first).unwrap();
+        let records = [
+            rec("previous", "codex", "demo", "model", boundary - 1),
+            rec("current", "codex", "demo", "model", boundary),
+        ];
+        store
+            .apply_records("codex", &records, &Pricing::bundled())
+            .unwrap();
+        store
+            .conn()
+            .execute("UPDATE usage SET day = '2000-01-01'", [])
+            .unwrap();
+        let report = store.report(2).unwrap();
+        assert_eq!(report.prev.calls, 1);
+        assert_eq!(report.totals.calls, 1);
+        assert_eq!(report.totals.active_days, 1);
+        assert_eq!(report.daily[0].tokens, report.totals.tokens);
+        assert_eq!(report.daily[0].day, report.from_day);
+    }
+
+    #[test]
     fn breakdowns_group_by_each_distinct_value() {
         let dir = std::env::temp_dir().join(format!("wt-report-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("report.db");
         let _ = std::fs::remove_file(&db);
         let mut store = Store::open(&db).unwrap();
-        let now = now_ms();
+        let now = crate::now_ms();
         let pricing = Pricing::bundled();
         let codex = [rec("r1", "codex", "C:/work/Alpha", "gpt-a", now - 1_000)];
         let opencode = [

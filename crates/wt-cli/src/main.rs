@@ -117,7 +117,7 @@ enum Cmd {
         #[command(flatten)]
         filters: Filters,
     },
-    /// Encrypted multi-device sync through a shared cloud folder
+    /// Encrypted multi-device sync over LAN, Tailscale, Telegram or a shared folder
     Sync {
         #[command(subcommand)]
         cmd: SyncCmd,
@@ -158,7 +158,7 @@ enum SyncCmd {
     Run,
     /// Show the vault and known devices
     Status,
-    /// Disconnect this device (remote shards in the folder are left untouched)
+    /// Disconnect and remove imported usage from this device
     Leave,
 }
 

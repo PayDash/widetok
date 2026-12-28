@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 const VAULT_FILE: &str = "vault.json";
@@ -34,6 +34,10 @@ const TELEGRAM_CODE_PREFIX: &[u8; 4] = b"WTV3";
 const TELEGRAM_API: &str = "https://api.telegram.org";
 const TG_MANIFEST_FORMAT: &str = "widetok-telegram-manifest";
 const TG_MANIFEST_CAPTION: &str = "Widetok sync manifest";
+const TG_BATCH: usize = 5;
+pub const TELEGRAM_BATCH_PAUSE: Duration = Duration::from_secs(5);
+const TG_SEND_INTERVAL: Duration = Duration::from_millis(1100);
+static TG_RETRY_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 const TG_TIMEOUT: Duration = Duration::from_secs(30);
 const TG_MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 const FRAME_VERSION: u8 = 1;
@@ -106,6 +110,47 @@ pub struct SyncOutcome {
     pub imported_records: usize,
     pub devices: usize,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub telegram: Option<TelegramProgress>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramProgress {
+    pub remaining: Option<usize>,
+    pub estimated_seconds: u64,
+    pub retry_seconds: u64,
+}
+
+impl TelegramProgress {
+    fn upload(remaining: usize, batch_time: Duration) -> Self {
+        let batches = remaining.div_ceil(TG_BATCH);
+        let estimate = batch_time.as_secs_f64() * remaining as f64 / TG_BATCH as f64
+            + TELEGRAM_BATCH_PAUSE.as_secs_f64() * batches.saturating_sub(1) as f64;
+        Self {
+            remaining: Some(remaining),
+            estimated_seconds: estimate.ceil() as u64,
+            retry_seconds: 0,
+        }
+    }
+
+    pub fn label(self) -> String {
+        if self.retry_seconds > 0 {
+            return format!("Telegram paused · Retrying in {}s", self.retry_seconds);
+        }
+        match self.remaining {
+            Some(0) => "Telegram · Upload complete".to_string(),
+            Some(n) => {
+                let seconds = self.estimated_seconds;
+                let eta = if seconds >= 60 {
+                    format!("{} min", seconds.div_ceil(60))
+                } else {
+                    format!("{}s", seconds.max(1))
+                };
+                format!("Uploading to Telegram · {n} files left · About {eta}")
+            }
+            None => "Checking Telegram…".to_string(),
+        }
+    }
 }
 
 impl SyncOutcome {
@@ -114,6 +159,12 @@ impl SyncOutcome {
             "+{} sent, +{} received",
             self.exported_records, self.imported_records
         );
+        if let Some(progress) = self.telegram {
+            s = progress.label();
+            if self.imported_records > 0 {
+                s.push_str(&format!(" · +{} received", self.imported_records));
+            }
+        }
         if self.devices > 0 {
             s.push_str(&format!(" · {} remote device(s)", self.devices));
         }
@@ -190,11 +241,22 @@ pub fn save_config(cfg: &SyncConfig) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
     }
     let raw = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, raw).map_err(|e| format!("save sync config: {e}"))?;
+    let tmp = path.with_extension(format!("{}.tmp", hex_encode(&random_bytes(8)?)));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|e| format!("save sync config: {e}"))?;
+    let result = file.write_all(raw.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = result.and_then(|_| std::fs::rename(&tmp, &path)) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("save sync config: {e}"));
     }
     Ok(())
 }
@@ -470,6 +532,7 @@ fn local_hub_urls(port: u16) -> Vec<String> {
     lan.sort();
     tailscale.extend(lan);
     tailscale.dedup();
+    tailscale.truncate(8);
     tailscale
 }
 
@@ -535,27 +598,52 @@ fn join_direct_vault_in(root: &Path, code: &str) -> Result<SyncConfig, String> {
     })
 }
 
+fn telegram_channel_id(chat: &str) -> Result<String, String> {
+    let chat = chat.trim();
+    let path = chat.strip_prefix("https://").unwrap_or(chat);
+    if let Some(link) = path.strip_prefix("t.me/c/") {
+        let (channel, message) = link
+            .split_once('/')
+            .ok_or("Copy a link to a post in the channel.")?;
+        let id = channel
+            .parse::<i64>()
+            .ok()
+            .filter(|id| (1..=997_852_516_352).contains(id));
+        let message = message.split(['?', '#']).next().unwrap_or_default();
+        if let Some(id) = id
+            && message.parse::<u64>().is_ok_and(|n| n > 0)
+        {
+            return Ok((-(1_000_000_000_000 + id)).to_string());
+        }
+        return Err("Copy the message link from a post inside your private channel.".to_string());
+    }
+    if path.starts_with("t.me/+") || path.starts_with("t.me/joinchat/") {
+        return Err("That's an invite link. Right-click a post inside the channel and choose Copy Message Link.".to_string());
+    }
+    if chat.starts_with('@') && chat.len() > 1 || chat.parse::<i64>().is_ok_and(|n| n < 0) {
+        return Ok(chat.to_string());
+    }
+    Err(
+        "Paste a private channel message link, a negative channel ID, or a public @username."
+            .to_string(),
+    )
+}
+
 fn normalize_telegram(token: &str, chat: &str) -> Result<(String, String), String> {
-    let token = token.trim().to_string();
-    let chat = chat.trim().to_string();
-    if token.is_empty() || !token.contains(':') {
+    let token = token.trim();
+    if !token.contains(':') {
         return Err(
             "Paste the bot token from @BotFather (it looks like 123456789:AAE...).".to_string(),
         );
     }
-    if chat.is_empty() {
-        return Err(
-            "Enter the Telegram channel: its @username or an id like -1001234567890.".to_string(),
-        );
-    }
-    Ok((token, chat))
+    Ok((token.to_string(), telegram_channel_id(chat)?))
 }
 
 /// Creates a Telegram-sync vault. `token` is a bot token from @BotFather and
 /// `chat` is a channel the bot can post and pin in.
 pub fn create_telegram_vault(token: &str, chat: &str) -> Result<(SyncConfig, String), String> {
     let (token, chat) = normalize_telegram(token, chat)?;
-    let agent = tg_agent();
+    let agent = tg_agent()?;
     tg_validate(&agent, &token, &chat)?;
     create_telegram_vault_in(&crate::data_dir().join("vaults"), &token, &chat)
 }
@@ -757,16 +845,27 @@ fn zstd_decompress_limited(blob: &[u8]) -> Result<Vec<u8>, String> {
 /// Exports this device's unexported records as new frames, exchanges frames with
 /// the vault, then imports every other device's frames into the local store.
 pub fn sync_store(store: &mut Store, cfg: &SyncConfig) -> Result<SyncOutcome, String> {
+    sync_store_with_progress(store, cfg, |_| {})
+}
+
+pub fn sync_store_with_progress(
+    store: &mut Store,
+    cfg: &SyncConfig,
+    mut progress: impl FnMut(TelegramProgress),
+) -> Result<SyncOutcome, String> {
     decode_key(&cfg.key)?;
     verify_vault_meta(&cfg.folder, &cfg.vault_id)?;
     let mut out = SyncOutcome::default();
+    if cfg.role != SyncRole::Host {
+        store.hub = None;
+    }
     match cfg.role {
         SyncRole::Folder => {
             export_pending(store, cfg, &mut out)?;
             import_available(store, cfg, &mut out)?;
         }
         SyncRole::Host => {
-            ensure_hub(cfg)?;
+            store.ensure_hub(cfg)?;
             export_pending(store, cfg, &mut out)?;
             import_available(store, cfg, &mut out)?;
         }
@@ -774,11 +873,20 @@ pub fn sync_store(store: &mut Store, cfg: &SyncConfig) -> Result<SyncOutcome, St
             export_pending(store, cfg, &mut out)?;
             let hub = reachable_hub(cfg)?;
             let own = store.device_id().to_string();
-            upload_local_frames(cfg, &hub, &own)?;
-            pull_remote_frames(store, cfg, &hub, &own, &mut out)?;
+            let frames = remote_frames(cfg, &hub)?;
+            upload_local_frames(cfg, &hub, &own, &frames)?;
+            pull_remote_frames(store, cfg, &hub, &own, frames, &mut out)?;
             import_available(store, cfg, &mut out)?;
         }
-        SyncRole::Telegram => sync_telegram(store, cfg, &mut out)?,
+        SyncRole::Telegram => {
+            if let Err(error) = sync_telegram(store, cfg, &mut out, &mut progress) {
+                let Some(wait) = telegram_wait() else {
+                    return Err(error);
+                };
+                let status = out.telegram.get_or_insert_default();
+                status.retry_seconds = wait.as_secs() + 1;
+            }
+        }
     }
     out.devices = store.remote_device_count();
     Ok(out)
@@ -790,46 +898,61 @@ pub fn sync_store(store: &mut Store, cfg: &SyncConfig) -> Result<SyncOutcome, St
 
 const HUB_PREFIX: &str = "/wt/v1/";
 
-static HUBS: OnceLock<Mutex<Vec<(u16, PathBuf)>>> = OnceLock::new();
+pub(crate) struct Hub {
+    config: Arc<SyncConfig>,
+    stop: mpsc::Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
 
-/// Starts the direct-sync HTTP listener for a host config. Idempotent per port+folder.
-pub fn ensure_hub(cfg: &SyncConfig) -> Result<(), String> {
-    if cfg.role != SyncRole::Host {
-        return Ok(());
-    }
-    let hubs = HUBS.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let guard = hubs
-            .lock()
-            .map_err(|_| "sync hub state poisoned".to_string())?;
-        if guard
-            .iter()
-            .any(|(port, folder)| *port == cfg.port && *folder == cfg.folder)
-        {
-            return Ok(());
+impl Drop for Hub {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
-    let listener = TcpListener::bind(("0.0.0.0", cfg.port))
-        .map_err(|e| format!("start direct sync on port {}: {e}", cfg.port))?;
-    let folder = cfg.folder.clone();
-    let vault_id = cfg.vault_id.clone();
-    std::thread::Builder::new()
-        .name("widetok-sync-hub".to_string())
-        .spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { continue };
-                let folder = folder.clone();
-                let vault_id = vault_id.clone();
-                let _ = std::thread::spawn(move || {
-                    let _ = handle_hub_conn(stream, &folder, &vault_id);
-                });
-            }
-        })
-        .map_err(|e| format!("start sync hub thread: {e}"))?;
-    hubs.lock()
-        .map_err(|_| "sync hub state poisoned".to_string())?
-        .push((cfg.port, cfg.folder.clone()));
-    Ok(())
+}
+
+impl Store {
+    fn ensure_hub(&mut self, cfg: &SyncConfig) -> Result<(), String> {
+        if self.hub.as_ref().is_some_and(|hub| *hub.config == *cfg) {
+            return Ok(());
+        }
+        self.hub = None;
+        let listener = TcpListener::bind(("0.0.0.0", cfg.port))
+            .map_err(|e| format!("start direct sync on port {}: {e}", cfg.port))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let (stop, shutdown) = mpsc::channel();
+        let config = Arc::new(cfg.clone());
+        let shared = Arc::clone(&config);
+        let thread = std::thread::Builder::new()
+            .name("widetok-sync-hub".to_string())
+            .spawn(move || {
+                while shutdown.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        if shutdown.recv_timeout(Duration::from_millis(50)).is_ok() {
+                            break;
+                        }
+                        continue;
+                    };
+                    // The store and listener hold one reference each. Allow eight active requests.
+                    if Arc::strong_count(&shared) >= 10 || stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
+                    let cfg = Arc::clone(&shared);
+                    let _ = std::thread::Builder::new().spawn(move || {
+                        let _ = handle_hub_conn(stream, &cfg);
+                    });
+                }
+            })
+            .map_err(|e| format!("start sync hub thread: {e}"))?;
+        self.hub = Some(Hub {
+            config,
+            stop,
+            thread: Some(thread),
+        });
+        Ok(())
+    }
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -891,20 +1014,28 @@ fn list_frames(folder: &Path) -> Vec<(String, String)> {
     out
 }
 
-fn write_frame_file(folder: &Path, device: &str, frame: &str, blob: &[u8]) -> Result<(), String> {
-    let dir = folder.join("shards").join(device);
+fn write_frame_file(
+    cfg: &SyncConfig,
+    device: &str,
+    frame: &str,
+    blob: &[u8],
+) -> Result<(), String> {
+    let id = decode_hex::<16>(frame)?;
+    decrypt_frame(cfg, &id, device, blob)?;
+    let dir = cfg.folder.join("shards").join(device);
     std::fs::create_dir_all(&dir).map_err(|e| format!("create shard dir: {e}"))?;
     let name = format!("{frame}.wtf");
     let path = dir.join(&name);
     if path.exists() {
         return Ok(());
     }
-    let tmp = dir.join(format!(".{name}.tmp"));
+    let tmp = dir.join(format!(".{name}.{}.tmp", hex_encode(&random_bytes(8)?)));
     std::fs::write(&tmp, blob).map_err(|e| format!("write frame: {e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("publish frame: {e}"))
 }
 
-fn handle_hub_conn(mut stream: TcpStream, folder: &Path, vault_id: &str) -> std::io::Result<()> {
+fn handle_hub_conn(mut stream: TcpStream, cfg: &SyncConfig) -> std::io::Result<()> {
+    let folder = &cfg.folder;
     let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
     let mut buf = Vec::with_capacity(4096);
@@ -952,7 +1083,7 @@ fn handle_hub_conn(mut stream: TcpStream, folder: &Path, vault_id: &str) -> std:
     let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
     let vault_ok = query
         .split('&')
-        .any(|kv| kv.strip_prefix("vault=") == Some(vault_id));
+        .any(|kv| kv.strip_prefix("vault=") == Some(cfg.vault_id.as_str()));
     if !vault_ok {
         return respond(&mut stream, 404, "Not Found", b"");
     }
@@ -983,12 +1114,9 @@ fn handle_hub_conn(mut stream: TcpStream, folder: &Path, vault_id: &str) -> std:
             let Some((device, frame)) = parse_shard_path(&p["frame/".len()..]) else {
                 return respond(&mut stream, 400, "Bad Request", b"");
             };
-            if body.len() < HEADER_LEN + 16 || &body[..4] != MAGIC {
-                return respond(&mut stream, 400, "Bad Request", b"");
-            }
-            match write_frame_file(folder, &device, &frame, &body) {
+            match write_frame_file(cfg, &device, &frame, &body) {
                 Ok(()) => respond(&mut stream, 200, "OK", b"ok"),
-                Err(_) => respond(&mut stream, 500, "Internal Server Error", b""),
+                Err(_) => respond(&mut stream, 400, "Bad Request", b""),
             }
         }
         _ => respond(&mut stream, 404, "Not Found", b""),
@@ -1086,7 +1214,17 @@ fn reachable_hub(cfg: &SyncConfig) -> Result<String, String> {
     ))
 }
 
-fn upload_local_frames(cfg: &SyncConfig, hub: &str, own: &str) -> Result<(), String> {
+fn upload_local_frames(
+    cfg: &SyncConfig,
+    hub: &str,
+    own: &str,
+    remote: &[(String, String)],
+) -> Result<(), String> {
+    let available: std::collections::HashSet<_> = remote
+        .iter()
+        .filter(|(device, _)| device == own)
+        .map(|(_, frame)| frame.as_str())
+        .collect();
     let dir = cfg.folder.join("shards").join(own);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Ok(());
@@ -1112,7 +1250,7 @@ fn upload_local_frames(cfg: &SyncConfig, hub: &str, own: &str) -> Result<(), Str
         else {
             continue;
         };
-        if decode_hex::<16>(&frame).is_err() {
+        if available.contains(frame.as_str()) || decode_hex::<16>(&frame).is_err() {
             continue;
         }
         let meta = std::fs::metadata(&path).map_err(|e| format!("stat frame: {e}"))?;
@@ -1129,20 +1267,23 @@ fn upload_local_frames(cfg: &SyncConfig, hub: &str, own: &str) -> Result<(), Str
     Ok(())
 }
 
-fn pull_remote_frames(
-    store: &Store,
-    cfg: &SyncConfig,
-    hub: &str,
-    own: &str,
-    out: &mut SyncOutcome,
-) -> Result<(), String> {
+fn remote_frames(cfg: &SyncConfig, hub: &str) -> Result<Vec<(String, String)>, String> {
     let path = format!("{HUB_PREFIX}list?{}", vault_query(cfg));
     let resp = hub_request(hub, "GET", &path, &[])?;
     if resp.status != 200 {
         return Err(format!("host refused frame list ({})", resp.status));
     }
-    let frames: Vec<(String, String)> = serde_json::from_slice(&resp.body)
-        .map_err(|_| "host sent an invalid frame list".to_string())?;
+    serde_json::from_slice(&resp.body).map_err(|_| "host sent an invalid frame list".to_string())
+}
+
+fn pull_remote_frames(
+    store: &Store,
+    cfg: &SyncConfig,
+    hub: &str,
+    own: &str,
+    frames: Vec<(String, String)>,
+    out: &mut SyncOutcome,
+) -> Result<(), String> {
     let mut per_device = std::collections::HashMap::<String, usize>::new();
     for (device, frame) in frames {
         if device == own || decode_hex::<16>(&device).is_err() || decode_hex::<16>(&frame).is_err()
@@ -1175,7 +1316,7 @@ fn pull_remote_frames(
                     push_error(out, format!("{device}/{frame}: bad frame from host"));
                     continue;
                 }
-                if let Err(e) = write_frame_file(&cfg.folder, &device, &frame, &r.body) {
+                if let Err(e) = write_frame_file(cfg, &device, &frame, &r.body) {
                     push_error(out, format!("{device}/{frame}: {e}"));
                 }
             }
@@ -1216,6 +1357,11 @@ impl TgManifest {
     }
 }
 
+pub(crate) struct TelegramCache {
+    file_id: String,
+    manifest: TgManifest,
+}
+
 struct TgPinned {
     message_id: i64,
     file_id: String,
@@ -1225,12 +1371,41 @@ fn telegram_params(cfg: &SyncConfig) -> Result<(String, String), String> {
     normalize_telegram(&cfg.telegram_token, &cfg.telegram_chat)
 }
 
-fn tg_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+fn tg_agent() -> Result<ureq::Agent, String> {
+    check_telegram_cooldown()?;
+    Ok(ureq::Agent::config_builder()
         .timeout_global(Some(TG_TIMEOUT))
         .http_status_as_error(false)
         .build()
-        .new_agent()
+        .new_agent())
+}
+
+pub fn telegram_wait() -> Option<Duration> {
+    let retry_at = (*TG_RETRY_AT.lock().ok()?)?;
+    retry_at.checked_duration_since(std::time::Instant::now())
+}
+
+fn check_telegram_cooldown() -> Result<(), String> {
+    if let Some(remaining) = telegram_wait() {
+        return Err(format!(
+            "Telegram rate limit. Wait {} seconds before retrying.",
+            remaining.as_secs() + 1
+        ));
+    }
+    Ok(())
+}
+
+fn telegram_rate_limit(value: &serde_json::Value) -> String {
+    let seconds = value
+        .pointer("/parameters/retry_after")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(60);
+    let wait = Duration::from_secs(seconds);
+    if let Ok(mut until) = TG_RETRY_AT.lock() {
+        *until = std::time::Instant::now().checked_add(wait);
+    }
+    format!("Telegram rate limit. Wait {seconds} seconds before retrying.")
 }
 
 fn tg_err_text(e: &ureq::Error, token: &str) -> String {
@@ -1252,8 +1427,6 @@ fn tg_error(code: i64, desc: &str, token: &str) -> String {
     {
         "The bot can't post or pin in that channel. Add it as an admin with post and pin permissions."
             .to_string()
-    } else if code == 429 || low.contains("too many requests") {
-        "Telegram is rate limiting this bot. Try again in a minute.".to_string()
     } else {
         format!("Telegram: {desc}")
     }
@@ -1266,14 +1439,20 @@ fn tg_parse_json(
 ) -> Result<serde_json::Value, String> {
     let mut resp =
         res.map_err(|e| format!("Telegram {what} failed: {}", tg_err_text(&e, token)))?;
+    let status = resp.status().as_u16();
     let raw = resp
         .body_mut()
         .with_config()
         .limit(4 * 1024 * 1024)
         .read_to_vec()
         .map_err(|e| format!("Telegram {what} failed: {}", tg_err_text(&e, token)))?;
-    let value: serde_json::Value = serde_json::from_slice(&raw)
-        .map_err(|_| format!("Telegram {what} returned an unreadable response."))?;
+    let value: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+    if status == 429 || value["error_code"] == 429 {
+        return Err(telegram_rate_limit(&value));
+    }
+    if value.is_null() {
+        return Err(format!("Telegram {what} returned an unreadable response."));
+    }
     if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
         let code = value
             .get("error_code")
@@ -1303,7 +1482,17 @@ fn tg_call(
 
 fn tg_validate(agent: &ureq::Agent, token: &str, chat: &str) -> Result<(), String> {
     tg_call(agent, token, "getMe", &[])?;
-    tg_call(agent, token, "getChat", &[("chat_id", chat.to_string())])?;
+    let channel = tg_call(agent, token, "getChat", &[("chat_id", chat.to_string())])?;
+    require_empty_pin(&channel)
+}
+
+fn require_empty_pin(channel: &serde_json::Value) -> Result<(), String> {
+    if channel
+        .pointer("/result/pinned_message")
+        .is_some_and(|pin| !pin.is_null())
+    {
+        return Err("This channel already has a pinned message. Join the existing vault or use a dedicated channel without a pin.".to_string());
+    }
     Ok(())
 }
 
@@ -1324,6 +1513,9 @@ fn tg_download(
         .call()
         .map_err(|e| format!("Telegram file download failed: {}", tg_err_text(&e, token)))?;
     let status = resp.status().as_u16();
+    if status == 429 {
+        return Err(telegram_rate_limit(&serde_json::Value::Null));
+    }
     if status != 200 {
         return Err(format!("Telegram file download failed ({status})."));
     }
@@ -1359,12 +1551,7 @@ fn tg_fetch_manifest(
     Ok(manifest)
 }
 
-fn tg_create_manifest(
-    agent: &ureq::Agent,
-    token: &str,
-    chat: &str,
-    had_foreign_pin: bool,
-) -> Result<TgPinned, String> {
+fn tg_create_manifest(agent: &ureq::Agent, token: &str, chat: &str) -> Result<TgPinned, String> {
     let bytes = TgManifest::empty().bytes()?;
     let part = ureq::unversioned::multipart::Part::bytes(&bytes)
         .file_name("widetok-manifest.json")
@@ -1385,15 +1572,6 @@ fn tg_create_manifest(
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "Telegram didn't return the manifest file.".to_string())?
         .to_string();
-    // getChat only reports one pinned message; clear a foreign pin so the manifest is it.
-    if had_foreign_pin {
-        tg_call(
-            agent,
-            token,
-            "unpinAllMessages",
-            &[("chat_id", chat.to_string())],
-        )?;
-    }
     tg_call(
         agent,
         token,
@@ -1464,38 +1642,119 @@ fn tg_upload_frame(
 }
 
 fn tg_ensure_manifest(
+    store: &mut Store,
     agent: &ureq::Agent,
     token: &str,
     chat: &str,
 ) -> Result<(TgPinned, TgManifest), String> {
     let chat_json = tg_call(agent, token, "getChat", &[("chat_id", chat.to_string())])?;
     if let Some(pin) = tg_pinned_from_chat(&chat_json) {
+        if let Some(cache) = &store.telegram_cache
+            && cache.file_id == pin.file_id
+        {
+            return Ok((pin, cache.manifest.clone()));
+        }
         let manifest = tg_fetch_manifest(agent, token, &pin)?;
+        store.telegram_cache = Some(TelegramCache {
+            file_id: pin.file_id.clone(),
+            manifest: manifest.clone(),
+        });
         return Ok((pin, manifest));
     }
-    let had_foreign_pin = chat_json.pointer("/result/pinned_message").is_some();
-    let pin = tg_create_manifest(agent, token, chat, had_foreign_pin)?;
+    require_empty_pin(&chat_json)?;
+    let pin = tg_create_manifest(agent, token, chat)?;
+    std::thread::sleep(TG_SEND_INTERVAL);
     Ok((pin, TgManifest::empty()))
 }
 
-fn sync_telegram(store: &mut Store, cfg: &SyncConfig, out: &mut SyncOutcome) -> Result<(), String> {
-    let (token, chat) = telegram_params(cfg)?;
-    export_pending(store, cfg, out)?;
-    let agent = tg_agent();
-    let (pin, mut manifest) = tg_ensure_manifest(&agent, &token, &chat)?;
-    let own = store.device_id().to_string();
-    let mut known: std::collections::HashSet<(String, String)> = manifest
+// The pinned document has no compare-and-swap operation. Keep each device's
+// upload receipts so a later poll can restore entries lost to a concurrent edit.
+fn merge_entries(manifest: &mut TgManifest, entries: &[TgEntry]) -> usize {
+    let mut known: std::collections::HashSet<_> = manifest
         .entries
         .iter()
         .map(|e| (e.device.clone(), e.frame.clone()))
         .collect();
-
-    let mut added = false;
-    for (device, frame) in list_frames(&cfg.folder) {
-        if device != own || known.contains(&(device.clone(), frame.clone())) {
-            continue;
+    let before = manifest.entries.len();
+    for entry in entries {
+        if known.insert((entry.device.clone(), entry.frame.clone())) {
+            manifest.entries.push(entry.clone());
         }
-        if manifest.entries.len() >= MAX_FILES_PER_DEVICE {
+    }
+    manifest.entries.len() - before
+}
+
+fn save_receipts(path: &Path, entries: &[TgEntry]) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    let bytes = serde_json::to_vec(entries).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, bytes)
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|e| format!("save Telegram receipts: {e}"))
+}
+
+fn reconcile_receipts(path: &Path, own: &str, remote: &TgManifest) -> Result<Vec<TgEntry>, String> {
+    let mut saved: Vec<TgEntry> = match std::fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|e| format!("read Telegram receipts: {e}"))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("read Telegram receipts: {e}")),
+    };
+    let mut seen: std::collections::HashSet<_> = saved.iter().map(|e| e.frame.clone()).collect();
+    let before = saved.len();
+    for entry in &remote.entries {
+        if entry.device == own && seen.insert(entry.frame.clone()) {
+            saved.push(entry.clone());
+        }
+    }
+    if saved.len() != before {
+        save_receipts(path, &saved)?;
+    }
+    Ok(saved)
+}
+
+fn sync_telegram(
+    store: &mut Store,
+    cfg: &SyncConfig,
+    out: &mut SyncOutcome,
+    progress: &mut impl FnMut(TelegramProgress),
+) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let (token, chat) = telegram_params(cfg)?;
+    let agent = tg_agent()?;
+    export_pending(store, cfg, out)?;
+    let (pin, mut manifest) = tg_ensure_manifest(store, &agent, &token, &chat)?;
+    let own = store.device_id().to_string();
+    let receipts = cfg.folder.join("telegram-pending.json");
+    let mut saved = reconcile_receipts(&receipts, &own, &manifest)?;
+    let mut known: std::collections::HashSet<_> = manifest
+        .entries
+        .iter()
+        .map(|e| (e.device.clone(), e.frame.clone()))
+        .collect();
+    let mut pending: Vec<_> = saved
+        .iter()
+        .filter(|e| known.insert((e.device.clone(), e.frame.clone())))
+        .cloned()
+        .collect();
+    let queue: Vec<_> = list_frames(&cfg.folder)
+        .into_iter()
+        .filter(|(device, frame)| {
+            device == &own && !known.contains(&(device.clone(), frame.clone()))
+        })
+        .collect();
+    let mut remaining = queue.len();
+    let batch_time = store.telegram_batch_time;
+    if remaining > 0 {
+        let status = TelegramProgress::upload(remaining, batch_time);
+        out.telegram = Some(status);
+        progress(status);
+    }
+    for (device, frame) in queue
+        .into_iter()
+        .take(TG_BATCH.saturating_sub(pending.len()))
+    {
+        if manifest.entries.len() + pending.len() >= MAX_FILES_PER_DEVICE {
             push_error(out, "Telegram vault manifest is full".to_string());
             break;
         }
@@ -1511,43 +1770,63 @@ fn sync_telegram(store: &mut Store, cfg: &SyncConfig, out: &mut SyncOutcome) -> 
             continue;
         }
         let blob = std::fs::read(&path).map_err(|e| format!("read frame: {e}"))?;
-        match tg_upload_frame(&agent, &token, &chat, &device, &frame, &blob) {
-            Ok(file_id) => {
-                manifest.entries.push(TgEntry {
-                    device: device.clone(),
-                    frame: frame.clone(),
-                    file_id,
-                });
-                known.insert((device, frame));
-                added = true;
-            }
-            Err(e) => {
-                push_error(out, format!("{device}/{frame}: {e}"));
-                break;
-            }
+        let file_id = tg_upload_frame(&agent, &token, &chat, &device, &frame, &blob)?;
+        let entry = TgEntry {
+            device,
+            frame,
+            file_id,
+        };
+        saved.push(entry.clone());
+        save_receipts(&receipts, &saved)?;
+        pending.push(entry);
+        remaining -= 1;
+        if remaining > 0 {
+            let status = TelegramProgress::upload(remaining, batch_time);
+            out.telegram = Some(status);
+            progress(status);
         }
+        std::thread::sleep(TG_SEND_INTERVAL);
     }
-    if added {
+    if !pending.is_empty() {
         // Merge with what another device may have written meanwhile.
-        let fresh = tg_call(&agent, &token, "getChat", &[("chat_id", chat.clone())])
-            .ok()
-            .and_then(|c| tg_pinned_from_chat(&c))
-            .and_then(|p| tg_fetch_manifest(&agent, &token, &p).ok());
-        if let Some(fresh) = fresh {
-            let mut merged = fresh;
-            for entry in &manifest.entries {
-                if !merged
-                    .entries
-                    .iter()
-                    .any(|m| m.device == entry.device && m.frame == entry.frame)
-                {
-                    merged.entries.push(entry.clone());
-                }
-            }
-            manifest = merged;
+        let channel = tg_call(&agent, &token, "getChat", &[("chat_id", chat.clone())])?;
+        let current = tg_pinned_from_chat(&channel)
+            .filter(|current| current.message_id == pin.message_id)
+            .ok_or("The pinned Widetok manifest changed during sync. Try again.")?;
+        let mut merged = if current.file_id == pin.file_id {
+            manifest
+        } else {
+            tg_fetch_manifest(&agent, &token, &current)?
+        };
+        let added = merge_entries(&mut merged, &pending);
+        if merged.entries.len() > MAX_FILES_PER_DEVICE {
+            return Err("Telegram vault manifest is full".to_string());
         }
-        tg_update_manifest(&agent, &token, &chat, &pin, &manifest)?;
+        manifest = merged;
+        if added > 0 {
+            tg_update_manifest(&agent, &token, &chat, &pin, &manifest)?;
+            // Verify the actual pin, including edits that raced our request.
+            let (confirmed, published) = tg_ensure_manifest(store, &agent, &token, &chat)?;
+            if confirmed.message_id != pin.message_id {
+                return Err("The pinned Widetok manifest changed during sync. Try again.".into());
+            }
+            manifest = published;
+            let mut check = manifest.clone();
+            if merge_entries(&mut check, &pending) > 0 {
+                push_error(
+                    out,
+                    "Another device updated the index. Widetok will retry automatically.".into(),
+                );
+            }
+        }
     }
+    if remaining > 0 {
+        store.telegram_batch_time = started.elapsed().max(TG_SEND_INTERVAL * TG_BATCH as u32);
+    }
+    out.telegram = Some(TelegramProgress::upload(
+        remaining,
+        store.telegram_batch_time,
+    ));
 
     let mut per_device = std::collections::HashMap::<String, usize>::new();
     for entry in &manifest.entries {
@@ -1579,11 +1858,14 @@ fn sync_telegram(store: &mut Store, cfg: &SyncConfig, out: &mut SyncOutcome) -> 
                     );
                     continue;
                 }
-                if let Err(e) = write_frame_file(&cfg.folder, &entry.device, &entry.frame, &blob) {
+                if let Err(e) = write_frame_file(cfg, &entry.device, &entry.frame, &blob) {
                     push_error(out, format!("{}/{}: {e}", entry.device, entry.frame));
                 }
             }
-            Err(e) => push_error(out, format!("{}/{}: {e}", entry.device, entry.frame)),
+            Err(e) => {
+                check_telegram_cooldown()?;
+                push_error(out, format!("{}/{}: {e}", entry.device, entry.frame));
+            }
         }
     }
     import_available(store, cfg, out)
@@ -1598,7 +1880,13 @@ fn export_pending(
     let (device_name, platform) = store.device_info(&device_id);
     let dir = cfg.folder.join("shards").join(&device_id);
     loop {
-        let records = store.pending_export(&device_id, BATCH)?;
+        // Older readers accept at most four regular batches per frame.
+        let batch = if cfg.role == SyncRole::Telegram {
+            BATCH * 4
+        } else {
+            BATCH
+        };
+        let records = store.pending_export(&device_id, batch)?;
         if records.is_empty() {
             break;
         }
@@ -1814,7 +2102,8 @@ impl Store {
                 })
             })
             .map_err(|e| e.to_string())?;
-        let mut records: Vec<SyncRecord> = rows.flatten().collect();
+        let mut records: Vec<SyncRecord> =
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
         let mut tools = self
             .conn()
             .prepare(
@@ -1832,7 +2121,7 @@ impl Store {
                     })
                 })
                 .map_err(|e| e.to_string())?;
-            rec.tools = items.flatten().collect();
+            rec.tools = items.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
         }
         Ok(records)
     }
@@ -1968,6 +2257,8 @@ impl Store {
     /// Forgets everything imported from other devices and marks local records as
     /// not yet exported, so the device can cleanly join a (new) vault.
     pub fn reset_sync(&mut self) -> Result<(), String> {
+        self.hub = None;
+        self.telegram_cache = None;
         let own = self.device_id().to_string();
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         tx.execute(
@@ -2074,7 +2365,78 @@ mod tests {
     }
 
     #[test]
+    fn telegram_concurrent_edits_recover_after_restart_without_reuploading() {
+        let dir = temp_dir("telegram-race");
+        let a = TgEntry {
+            device: "a".into(),
+            frame: "one".into(),
+            file_id: "first".into(),
+        };
+        let b = TgEntry {
+            device: "b".into(),
+            frame: "two".into(),
+            file_id: "second".into(),
+        };
+        let mut left = TgManifest::empty();
+        let mut right = left.clone();
+        merge_entries(&mut left, std::slice::from_ref(&a));
+        merge_entries(&mut right, std::slice::from_ref(&b));
+        let receipts = dir.join("receipts.json");
+        reconcile_receipts(&receipts, "a", &left).unwrap();
+        // B overwrites A after both saw the empty pin. A restarts and reads B's pin.
+        let saved = reconcile_receipts(&receipts, "a", &right).unwrap();
+        assert_eq!(merge_entries(&mut right, &saved), 1);
+        assert_eq!(right.entries, vec![b, a]);
+        assert_eq!(merge_entries(&mut right, &saved), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn telegram_private_message_links_convert_to_bot_ids() {
+        assert_eq!(
+            telegram_channel_id("https://t.me/c/1234567890/2?").unwrap(),
+            "-1001234567890"
+        );
+        assert_eq!(
+            telegram_channel_id("t.me/c/42/1").unwrap(),
+            "-1000000000042"
+        );
+        assert_eq!(
+            telegram_channel_id("-1001234567890").unwrap(),
+            "-1001234567890"
+        );
+        assert_eq!(telegram_channel_id("@channel").unwrap(), "@channel");
+        assert!(telegram_channel_id("https://t.me/+invite").is_err());
+        assert!(telegram_channel_id("https://t.me/c/123/").is_err());
+    }
+
+    #[test]
+    fn telegram_estimate_accounts_for_batches_and_pauses() {
+        let status = TelegramProgress::upload(105, Duration::from_secs(10));
+        assert_eq!(status.estimated_seconds, 310);
+        assert!(status.label().contains("About 6 min"));
+        assert_eq!(
+            TelegramProgress::upload(0, Duration::from_secs(10)).estimated_seconds,
+            0
+        );
+    }
+
+    #[test]
+    fn telegram_honors_server_cooldown() {
+        let body = serde_json::json!({"error_code":429,"parameters":{"retry_after":90}});
+        assert!(telegram_rate_limit(&body).contains("90 seconds"));
+        assert!(tg_agent().is_err());
+        *TG_RETRY_AT.lock().unwrap() = None;
+        assert!(tg_agent().is_ok());
+    }
+
+    #[test]
     fn telegram_code_roundtrip_and_rejects_other_modes() {
+        assert!(require_empty_pin(&serde_json::json!({"result":{}})).is_ok());
+        assert!(
+            require_empty_pin(&serde_json::json!({"result":{"pinned_message":{"message_id": 1}}}))
+                .is_err()
+        );
         let root = temp_dir("tg");
         let (cfg, code) = create_telegram_vault_in(
             &root.join("host-vaults"),
@@ -2171,6 +2533,8 @@ mod tests {
         let out_a3 = sync_store(&mut a, &host).unwrap();
         assert_eq!(out_a3.imported_records + out_a3.exported_records, 0);
         assert!(join_direct_vault_in(&root.join("x"), "WTV1bad").is_err());
+        a.reset_sync().unwrap();
+        assert!(reachable_hub(&client).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 

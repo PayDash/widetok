@@ -1,0 +1,291 @@
+use super::*;
+use std::time::Instant;
+
+const SCAN_INTERVAL: Duration = Duration::from_secs(60);
+
+fn sync_deadline(progress: Option<TelegramProgress>) -> Instant {
+    Instant::now()
+        + match progress {
+            Some(TelegramProgress {
+                retry_seconds: 1.., ..
+            }) => Duration::from_secs(1),
+            Some(TelegramProgress {
+                remaining: Some(1..),
+                ..
+            }) => sync::TELEGRAM_BATCH_PAUSE,
+            _ => Duration::from_secs(15),
+        }
+}
+
+fn deliver_allowances(store: &Store, out: &Sender<Msg>, slot: &WakeSlot) {
+    deliver(out, slot, Msg::Allowances(store.allowances()));
+}
+
+fn deliver(out: &Sender<Msg>, slot: &WakeSlot, msg: Msg) {
+    if out.send(msg).is_ok() {
+        let waker = slot.lock().ok().and_then(|g| g.clone());
+        if let Some(wake) = waker {
+            wake();
+        }
+    }
+}
+
+fn ensure_store<'a>(slot: &'a mut Option<Store>, db: &Path) -> Result<&'a mut Store, String> {
+    match slot {
+        Some(s) => Ok(s),
+        None => {
+            let s = Store::open(db)?;
+            Ok(slot.insert(s))
+        }
+    }
+}
+
+pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
+    let db = default_db_path();
+    let mut store: Option<Store> = None;
+    let mut config: Option<SyncConfig> = sync::load_config();
+    let mut last_query = Query::days(30);
+    let mut sync_failed = false;
+    let mut telegram: Option<TelegramProgress> = None;
+    let autoscan = std::env::var_os("WIDETOK_NO_AUTOSCAN").is_none();
+    let mut next_scan = Instant::now() + SCAN_INTERVAL;
+    let mut next_sync = Instant::now() + Duration::from_secs(15);
+    let mut last_successful_scan = None;
+    let exchange = |store: &mut Store, cfg: &SyncConfig| {
+        sync::sync_store_with_progress(store, cfg, |progress| {
+            deliver(&out, &slot, Msg::TelegramProgress(progress));
+        })
+    };
+    loop {
+        let now = Instant::now();
+        let mut deadline = next_sync;
+        if autoscan {
+            deadline = deadline.min(next_scan);
+        }
+        let job = match jobs.recv_timeout(deadline.saturating_duration_since(now)) {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) if autoscan && Instant::now() >= next_scan => {
+                Job::Scan {
+                    query: last_query.clone(),
+                    full: false,
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                next_sync = Instant::now() + Duration::from_secs(15);
+                if let Some(mut progress) = telegram
+                    && progress.retry_seconds > 0
+                    && let Some(wait) = sync::telegram_wait()
+                {
+                    next_sync = Instant::now() + Duration::from_secs(1);
+                    progress.retry_seconds = wait.as_secs() + 1;
+                    deliver(&out, &slot, Msg::TelegramProgress(progress));
+                    continue;
+                }
+                let Some(cfg) = config.clone() else { continue };
+                let Ok(s) = ensure_store(&mut store, &db) else {
+                    continue;
+                };
+                let result = exchange(s, &cfg);
+                next_sync = sync_deadline(result.as_ref().ok().and_then(|o| o.telegram));
+                let changed = match &result {
+                    Ok(outcome) => {
+                        sync_failed
+                            || outcome.exported_records + outcome.imported_records > 0
+                            || !outcome.errors.is_empty()
+                            || outcome.telegram != telegram
+                    }
+                    Err(_) => !sync_failed,
+                };
+                sync_failed = result.is_err();
+                if let Ok(outcome) = &result {
+                    telegram = outcome.telegram;
+                }
+                if changed {
+                    let refresh = result
+                        .as_ref()
+                        .is_ok_and(|outcome| outcome.imported_records > 0);
+                    let mut update = SyncUpdate {
+                        config: Some(cfg),
+                        outcome: None,
+                        error: None,
+                    };
+                    match result {
+                        Ok(outcome) => update.outcome = Some(outcome),
+                        Err(e) => update.error = Some(e),
+                    }
+                    deliver(&out, &slot, Msg::Synced(Box::new(update)));
+                    if refresh && let Ok(report) = s.report_query(&last_query) {
+                        deliver(&out, &slot, Msg::Loaded(Box::new(report)));
+                        deliver_allowances(s, &out, &slot);
+                    }
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        match job {
+            Job::Sessions {
+                query,
+                search,
+                page,
+            } => {
+                let result = ensure_store(&mut store, &db)
+                    .and_then(|store| store.sessions_page(&query, &search, page));
+                deliver(
+                    &out,
+                    &slot,
+                    Msg::Sessions {
+                        query,
+                        search,
+                        page,
+                        result,
+                    },
+                );
+            }
+            Job::SavePlan { agent, plan } => {
+                let result = ensure_store(&mut store, &db).and_then(|store| {
+                    store.save_plan(&agent, plan.as_ref())?;
+                    store.allowances()
+                });
+                deliver(&out, &slot, Msg::Allowances(result));
+            }
+            Job::Load { query } => {
+                last_query = query.clone();
+                let res = ensure_store(&mut store, &db).and_then(|s| {
+                    if !autoscan {
+                        deliver_allowances(s, &out, &slot);
+                    }
+                    s.report_query(&query)
+                });
+                match res {
+                    Ok(report) => deliver(&out, &slot, Msg::Loaded(Box::new(report))),
+                    Err(e) => deliver(&out, &slot, Msg::Failed(format!("load report: {e}"))),
+                }
+            }
+            Job::Scan { query, full } => {
+                last_query = query.clone();
+                let price =
+                    Pricing::load_cache(&pricing_cache_path()).unwrap_or_else(Pricing::bundled);
+                let res = ensure_store(&mut store, &db).and_then(|s| {
+                    let stats = s.scan(&price, full);
+                    if stats.errors.is_empty() {
+                        last_successful_scan = Some(wt_store::now_ms());
+                    }
+                    deliver(
+                        &out,
+                        &slot,
+                        Msg::Scanned(ScanInfo {
+                            inserted: stats.inserted,
+                            error: stats.errors.first().cloned(),
+                            completed_ms: last_successful_scan,
+                        }),
+                    );
+                    deliver_allowances(s, &out, &slot);
+                    let synced = config.clone().map(|cfg| (cfg.clone(), exchange(s, &cfg)));
+                    let report = s.report_query(&query)?;
+                    Ok((synced, report))
+                });
+                next_scan = Instant::now() + SCAN_INTERVAL;
+                match res {
+                    Ok((synced, report)) => {
+                        if let Some((cfg, outcome)) = synced {
+                            sync_failed = outcome.is_err();
+                            telegram = outcome.as_ref().ok().and_then(|out| out.telegram);
+                            next_sync = sync_deadline(telegram);
+                            let update = match outcome {
+                                Ok(outcome) => SyncUpdate {
+                                    config: Some(cfg),
+                                    outcome: Some(outcome),
+                                    error: None,
+                                },
+                                Err(e) => SyncUpdate {
+                                    config: Some(cfg),
+                                    outcome: None,
+                                    error: Some(format!("sync: {e}")),
+                                },
+                            };
+                            deliver(&out, &slot, Msg::Synced(Box::new(update)));
+                        }
+                        deliver(&out, &slot, Msg::Loaded(Box::new(report)));
+                    }
+                    Err(e) => deliver(&out, &slot, Msg::Failed(format!("scan: {e}"))),
+                }
+            }
+            Job::Sync { action, query } => {
+                last_query = query.clone();
+                let mut update = SyncUpdate {
+                    config: config.clone(),
+                    outcome: None,
+                    error: None,
+                };
+                let mut reload = false;
+                let res = ensure_store(&mut store, &db).and_then(|s| {
+                    let next = match action {
+                        SyncAction::Host => sync::create_direct_vault()?.0,
+                        SyncAction::JoinDirect { code } => sync::join_direct_vault(&code)?,
+                        SyncAction::TelegramCreate { token, chat } => {
+                            sync::create_telegram_vault(&token, &chat)?.0
+                        }
+                        SyncAction::TelegramJoin { code } => sync::join_telegram_vault(&code)?,
+                        SyncAction::Create { folder } => sync::create_vault(Path::new(&folder))?.0,
+                        SyncAction::Join { folder, code } => {
+                            sync::join_vault(Path::new(&folder), &code)?
+                        }
+                        SyncAction::Run => {
+                            let cfg = config.as_ref().ok_or("Not connected to a vault.")?;
+                            reload = true;
+                            update.outcome = Some(exchange(s, cfg)?);
+                            return Ok(());
+                        }
+                        SyncAction::Leave => {
+                            sync::clear_config()?;
+                            config = None;
+                            reload = true;
+                            return s.reset_sync();
+                        }
+                    };
+                    sync::save_config(&next)?;
+                    config = Some(next.clone());
+                    reload = true;
+                    s.reset_sync()?;
+                    if next.role == SyncRole::Telegram {
+                        deliver(
+                            &out,
+                            &slot,
+                            Msg::Synced(Box::new(SyncUpdate {
+                                config: config.clone(),
+                                outcome: None,
+                                error: None,
+                            })),
+                        );
+                        deliver(
+                            &out,
+                            &slot,
+                            Msg::TelegramProgress(TelegramProgress::default()),
+                        );
+                    }
+                    update.outcome = Some(exchange(s, &next)?);
+                    Ok(())
+                });
+                update.config = config.clone();
+                if let Err(e) = res {
+                    update.error = Some(e);
+                }
+                sync_failed = update.error.is_some();
+                telegram = update.outcome.as_ref().and_then(|out| out.telegram);
+                next_sync = sync_deadline(telegram);
+                deliver(&out, &slot, Msg::Synced(Box::new(update)));
+                if reload {
+                    let res = ensure_store(&mut store, &db).and_then(|s| {
+                        deliver_allowances(s, &out, &slot);
+                        s.report_query(&query)
+                    });
+                    match res {
+                        Ok(report) => deliver(&out, &slot, Msg::Loaded(Box::new(report))),
+                        Err(e) => deliver(&out, &slot, Msg::Failed(format!("load report: {e}"))),
+                    }
+                }
+            }
+        }
+    }
+}

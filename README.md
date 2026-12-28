@@ -4,38 +4,68 @@ Local AI token and cost tracker in pure Rust: CLI + a Rune-native desktop dashbo
 
 ## Run
 
-```powershell
+Use Rust stable (1.99 or newer). On macOS, run the commands below in Terminal from the repository root.
+
+```sh
 cargo run -p wt-cli -- scan            # ingest agent logs into the local store (incremental)
 cargo run -p wt-cli -- overview        # totals, agents, models, projects, tools, sessions
 cargo run -p wt-cli -- pricing update  # refresh prices from LiteLLM and reprice stored rows
 cargo run -p wt-app                    # desktop dashboard
 ```
 
-Prebuilt binaries come from tagged releases (`v*`), built by `.github/workflows/release.yml`:
+For local builds, run `cargo build --locked --release -p wt-app -p wt-cli`. On Windows the dashboard is `target\release\widetok-app.exe`. On macOS the binary is `target/release/widetok-app`. Close the previous copy before starting a new one.
+
+## Release policy
+
+Only publish a release when the owner explicitly requests one. Regular pushes run CI checks. They do not create tags, change versions, or publish binaries. See [AGENTS.md](AGENTS.md) for the same rule on both computers.
+
+For an approved release, select the requested `v*` tag in the manual release workflow and enter that exact tag in `release_tag`. A tag push alone does not start packaging. Release artifacts include
 
 - `widetok-windows-x64.zip` – `Widetok.exe` (dashboard), `widetok-cli.exe` (CLI), README/LICENSE/NOTICE.
 - `widetok-macos-<arch>.dmg` – `Widetok.app` (dashboard, CLI at `Widetok.app/Contents/MacOS/widetok-cli`) and an Applications shortcut. The build is ad-hoc signed only: right-click → Open the first time, or `xattr -dr com.apple.quarantine /Applications/Widetok.app`.
 
-`wt-cli` commands: `scan [--full]`, `overview|daily|agents|models|projects|tools|sessions [--days N] [--json]`, `export --json`, `pricing update|show`, `paths`. The first CLI argument defaults to `overview`.
+`wt-cli` commands: `scan [--full]`, `overview|daily|agents|models|projects|devices|tools|sessions [--days N] [--json]`, `export [--out FILE]`, `sync`, `pricing update|show`, `paths`. The first CLI argument defaults to `overview`.
 
 Data lives in `%APPDATA%\Widetok` (Windows), `~/Library/Application Support/Widetok` (macOS), or `$XDG_DATA_HOME/widetok`; override with `WIDETOK_DATA_DIR`.
 
 ## Dashboard
 
 - **Overview** – tokens, cost, calls and active days against the previous equal window; daily tokens/cost chart; token share by agent; top models, projects, tool attribution and recent sessions.
-- **Agents / Models / Projects / Tools / Sessions** – full tables for the selected period (7d / 30d / 90d).
+- **Agents / Models / Projects / Devices / Tools / Sessions** – ranked breakdowns and recent sessions for 7, 30, 90 or 365 local calendar days, including today. Filter by device and agent. The cost tile flags calls with missing prices.
 - **Themes** – Widetok (blue on navy) and Noir (black / white / gray with low-contrast blue, red and green accents). The choice is remembered in `<data dir>/theme`.
-- **Live data** – the UI thread only holds a `Report` snapshot; a worker thread owns SQLite, runs the startup scan and answers period changes. `Scan now` triggers another incremental scan.
+- **Live data** – a worker scans changed logs at startup and every 60 seconds while the desktop is open. The title bar shows the last successful scan. Use **Scan now** for an immediate refresh. Set `WIDETOK_NO_AUTOSCAN=1` to disable automatic scans. Each scan checks file size and modification time, including SQLite WAL files. A changed file is parsed again and duplicate usage IDs are ignored.
+- **Sessions** – Overview shows the latest six sessions. Open Sessions for pages of 14, search by project, model, agent, device or session ID, and select a row to see token counts, calls, and costs by model. The search matches any turn and keeps the entire session within the selected date range. The CLI report retains the latest 14 rows and includes the total session count.
 
-Snapshots for UI review:
+## Subscription allowances
+
+**Allowances** reads the most recent Codex rate-limit event from local rollouts. For ChatGPT Plus, the provider can report a five-hour window and a weekly window. The app shows the remaining percentage, the reported reset time in local time, and when the reading was recorded. After a reset passes, the app waits for a fresh reading. The next Codex activity and scan can supply it.
+
+ChatGPT and Codex can share allowance. The provider percentages cannot be converted into a fixed number of tokens from local logs. Use **Settings → Usage** in ChatGPT for the account view. Widetok reads local logs without requesting an account password or API key.
+
+For any supported agent, choose an agent under **Monthly counters**, enter the day of the month when your plan renews, and optionally enter a token limit. The counter uses all recorded tokens for that agent across devices in this database, including cached tokens. A renewal on the 31st falls on the final day of shorter months. The settings stay local. These are estimates and can differ from provider usage when an agent connects to multiple accounts or models.
+
+## Sync
+
+The Sync tab supports direct LAN or Tailscale hosting, a shared cloud folder, and a dedicated private Telegram channel. The desktop app checks for updates every 15 seconds while idle. Keep the host app open for direct sync.
+
+For Telegram, open **Sync → Use Telegram instead**. Send `/newbot` to @BotFather and paste the token it returns. Create a private channel, add the bot as an administrator with permission to post and edit messages, and post an unpinned test message. Copy the message link and paste it into Widetok. The app accepts private `t.me/c/…` links, negative channel IDs, and public @usernames. Keep the app open during the first upload. Sync shows an estimate and automatically retries after Telegram's requested wait.
+
+The Telegram index is a pinned document shared by both computers. Each computer retains local upload receipts and checks the published index. If concurrent edits hide an upload, a later sync restores its entry without sending the same file again. Both computers should run the updated build. Keep the app open so it can retry after interruptions.
+
+Use `widetok sync host`, `widetok sync init --folder PATH` or `widetok sync telegram --token TOKEN --chat CHANNEL` to create a vault. Join using `widetok sync join --code CODE` and add `--folder PATH` for a shared folder. Pairing codes contain the vault key and, for Telegram, the bot token. Use a channel with no pinned messages and grant the bot permission to post and pin.
+
+`widetok sync status` lists devices. `widetok sync run` exchanges records. Leaving a vault removes imported records from this device and keeps local usage and encrypted shards.
+
+## Snapshots
+
+Snapshots use the stored report. On macOS, run `cargo run -p wt-app -- --size 900x680 --snap target/ui-widetok.png`.
 
 ```powershell
-$env:WIDETOK_NO_AUTOSCAN = "1"   # keep headless snapshots in the resting state
 cargo run -p wt-app -- --snap target/ui-widetok.png
 cargo run -p wt-app -- --scene noir --snap target/ui-noir.png
 ```
 
-Scenes: `noir`, `noir-overview`, `cost`, `agents`, `models`, `projects`, `tools`, `sessions`.
+Scenes include `noir`, `noir-overview`, `cost`, `agents`, `models`, `projects`, `devices`, `tools`, `sessions`, `allowances`, `year`, `sync`, `sync-on`, and `sync-telegram`.
 
 ## Agents and attribution
 
@@ -59,12 +89,12 @@ Costs are integer micro-USD. Agents that report their own cost keep it (`cost_so
 - `crates/wt-parsers` – one module per agent, each with fixtures.
 - `crates/wt-store` – SQLite schema (WAL), incremental scan checkpoints, repricing, aggregated reports.
 - `crates/wt-cli` – `widetok` binary.
-- `crates/wt-app` – `widetok-app` Rune dashboard (`theme.rs` holds the palettes).
+- `crates/wt-app` – `widetok-app` Rune dashboard. `worker.rs` handles background jobs, `sessions.rs` handles search and pagination, `allowance_ui.rs` shows subscriptions, `sync_ui.rs` handles pairing, and `theme.rs` holds the palettes.
 
 Check: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 
 ## Status
 
-Working now: local ingest, store, reports, pricing, CLI, dashboard with live data, period picker and theme switcher.
+Local ingest, reports, pricing, encrypted sync, the CLI, and the desktop dashboard are available on Windows and macOS.
 
-Not built yet: encrypted Google Drive sync, live quota widgets, budgets/forecasts, tray/background daemon, packaging, the 3D compositor layer and the extra Codex-style / Claude-style skins. macOS is untested on real hardware.
+The desktop app runs scans and sync while open. Local usage history remains available offline.

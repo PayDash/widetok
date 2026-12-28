@@ -43,8 +43,8 @@ impl Parser for ZCode {
                     ))
                 })
                 .map_err(|e| format!("tool_usage: {e}"))?;
-            for row in rows.flatten() {
-                let (sid, turn, name) = row;
+            for row in rows {
+                let (sid, turn, name) = row.map_err(|e| format!("tool_usage row: {e}"))?;
                 tools
                     .entry((sid, turn))
                     .or_default()

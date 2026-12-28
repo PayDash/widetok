@@ -37,6 +37,8 @@ const BUNDLED: &[(&str, Price)] = &[
     ("claude-haiku-4", Price::new(1.0, 5.0, 0.1, 1.25)),
     ("claude-3-5-haiku", Price::new(0.8, 4.0, 0.08, 1.0)),
     ("claude-3-5-sonnet", Price::new(3.0, 15.0, 0.3, 3.75)),
+    ("gpt-6.1-sol", Price::new(2.0, 10.0, 0.1, 0.0)),
+    ("gpt-6.2-sol", Price::new(2.0, 10.0, 0.1, 0.0)),
     ("gpt-5-codex", Price::new(1.25, 10.0, 0.125, 0.0)),
     ("gpt-5", Price::new(1.25, 10.0, 0.125, 0.0)),
     ("gpt-4.1", Price::new(2.0, 8.0, 0.5, 0.0)),

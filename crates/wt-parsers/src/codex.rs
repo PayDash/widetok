@@ -9,6 +9,119 @@ use wt_core::{ToolKind, ToolUse, UsageRecord, record_id};
 
 pub struct Codex;
 
+#[derive(Debug, Clone)]
+pub struct CodexAllowance {
+    pub plan: String,
+    pub observed_ms: i64,
+    pub windows: Vec<LimitWindow>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LimitWindow {
+    pub minutes: u64,
+    pub used_percent: f64,
+    pub reset_ms: Option<i64>,
+}
+
+fn allowance(line: &str) -> Option<CodexAllowance> {
+    if !line.contains("rate_limits") {
+        return None;
+    }
+    let event = parse_json(line)?;
+    let payload = event.get("payload")?;
+    if s(event.get("type")) != "event_msg" || s(payload.get("type")) != "token_count" {
+        return None;
+    }
+    let limits = payload.get("rate_limits")?;
+    let id = s(limits.get("limit_id"));
+    if !id.is_empty() && id != "codex" {
+        return None;
+    }
+    let windows: Vec<_> = ["primary", "secondary"]
+        .into_iter()
+        .filter_map(|key| {
+            let window = limits.get(key)?;
+            let used_percent = window.get("used_percent")?.as_f64()?;
+            let minutes = window.get("window_minutes")?.as_u64()?;
+            if minutes == 0 || used_percent < 0.0 {
+                return None;
+            }
+            Some(LimitWindow {
+                minutes,
+                used_percent,
+                reset_ms: window
+                    .get("resets_at")
+                    .and_then(|v| v.as_i64())
+                    .filter(|t| *t > 0)
+                    .and_then(|t| t.checked_mul(1000)),
+            })
+        })
+        .collect();
+    if windows.is_empty() {
+        return None;
+    }
+    Some(CodexAllowance {
+        plan: s(limits.get("plan_type")).to_string(),
+        observed_ms: iso_ms(event.get("timestamp"))?,
+        windows,
+    })
+}
+
+/// Read the latest account snapshot without retaining prompts or credentials.
+/// Newest rollouts usually have it in the final few lines.
+pub fn latest_allowance() -> Option<CodexAllowance> {
+    let mut files = Codex
+        .files()
+        .into_iter()
+        .filter_map(|path| {
+            let modified = path.metadata().ok()?.modified().ok()?;
+            Some((modified, path))
+        })
+        .collect::<Vec<_>>();
+    files.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
+    for (_, path) in files {
+        if let Some(snapshot) = file_allowance(&path) {
+            return Some(snapshot);
+        }
+    }
+    None
+}
+
+fn file_allowance(path: &Path) -> Option<CodexAllowance> {
+    use std::io::{Read, Seek, SeekFrom};
+    if path.extension().is_some_and(|ext| ext == "zst") {
+        let mut latest = None;
+        for_each_line(path, |line| {
+            if let Some(snapshot) = allowance(line) {
+                latest = Some(snapshot);
+            }
+            Ok(())
+        })
+        .ok()?;
+        return latest;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let mut end = size;
+    let mut partial = Vec::new();
+    while end > 0 {
+        let start = end.saturating_sub(64 * 1024);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = vec![0; (end - start) as usize];
+        file.read_exact(&mut bytes).ok()?;
+        bytes.extend_from_slice(&partial);
+        let mut lines = bytes.split(|b| *b == b'\n');
+        partial = lines.next()?.to_vec();
+        for line in lines.rev() {
+            if let Some(snapshot) = std::str::from_utf8(line).ok().and_then(allowance) {
+                return Some(snapshot);
+            }
+        }
+        end = start;
+    }
+    allowance(std::str::from_utf8(&partial).ok()?)
+}
+
 fn homes() -> Vec<PathBuf> {
     if let Some(h) = std::env::var_os("CODEX_HOME") {
         return vec![PathBuf::from(h)];
@@ -24,8 +137,9 @@ impl Parser for Codex {
     fn id(&self) -> &'static str {
         "codex"
     }
+
     fn version(&self) -> u32 {
-        2
+        3
     }
 
     fn files(&self) -> Vec<PathBuf> {
@@ -44,6 +158,8 @@ impl Parser for Codex {
         let mut cwd: Option<String> = None;
         let mut model = String::from("unknown");
         let mut pending: Vec<ToolUse> = Vec::new();
+        let mut fallback_tools = Vec::new();
+        let mut last_total = None;
         let mut primary: Vec<UsageRecord> = Vec::new();
         let mut fallback: Vec<UsageRecord> = Vec::new();
         let mut ordinal: u64 = 0;
@@ -97,6 +213,7 @@ impl Parser for Codex {
                         _ => None,
                     };
                     if let Some(t) = tool {
+                        fallback_tools.push(t.clone());
                         pending.push(t);
                     }
                 }
@@ -129,8 +246,13 @@ impl Parser for Codex {
                     let Some(last) = pl.get("info").and_then(|i| i.get("last_token_usage")) else {
                         return Ok(());
                     };
-                    // Carry pending tools forward: a later token_usage_record
-                    // would own them, so only fold them into fallback records.
+                    // Codex may repeat the last usage when reporting rate limits.
+                    if let Some(total) = pl["info"].get("total_token_usage") {
+                        if last_total.as_ref() == Some(total) {
+                            return Ok(());
+                        }
+                        last_total = Some(total.clone());
+                    }
                     let rec = make_record(
                         &session_id,
                         &format!("o{ordinal}"),
@@ -138,7 +260,7 @@ impl Parser for Codex {
                         &cwd,
                         ts,
                         last,
-                        pending.clone(),
+                        std::mem::take(&mut fallback_tools),
                     );
                     if let Some(r) = rec {
                         fallback.push(r);
@@ -219,6 +341,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn allowance_uses_latest_snapshot_even_when_usage_is_unchanged() {
+        let dir = crate::testutil::temp_dir("codex-allowance");
+        let file = dir.join("rollout-test.jsonl");
+        let snapshot = r#"{"type":"event_msg","timestamp":"2026-12-24T07:24:44Z","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","plan_type":"plus","primary":{"window_minutes":300,"used_percent":63.5,"resets_at":1798500297},"secondary":{"window_minutes":10080,"used_percent":41}}}}"#;
+        std::fs::write(
+            &file,
+            format!(
+                "{}\n{}\n{}\n{{",
+                snapshot.replace("63.5", "40.0"),
+                snapshot,
+                "x".repeat(66000)
+            ),
+        )
+        .unwrap();
+        let latest = file_allowance(&file).unwrap();
+        assert_eq!(latest.plan, "plus");
+        assert_eq!(latest.windows[0].used_percent, 63.5);
+        assert_eq!(latest.windows[0].reset_ms, Some(1798500297000));
+        assert_eq!(latest.windows[1].minutes, 10080);
+        assert!(allowance(&snapshot.replace("codex", "other")).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn parses_usage_records_and_attributes_tools() {
         let dir = crate::testutil::temp_dir("codex");
         let file = dir.join("rollout-test.jsonl");
@@ -258,13 +404,18 @@ mod tests {
             &file,
             [
                 r#"{"timestamp":"2026-12-24T07:24:37.268Z","type":"session_meta","payload":{"id":"sess-2","cwd":"C:/x"}}"#,
+                r#"{"type":"response_item","payload":{"type":"function_call","name":"read"}}"#,
                 r#"{"timestamp":"2026-12-24T07:24:44.608Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10},"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10,"reasoning_output_tokens":4}}}}"#,
+                r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10},"last_token_usage":{"input_tokens":100,"output_tokens":10}}}}"#,
+                r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200},"last_token_usage":{"input_tokens":100}}}}"#,
             ]
             .join("\n"),
         )
         .unwrap();
         let recs = Codex.parse(&file).unwrap();
-        assert_eq!(recs.len(), 1);
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].tools.len(), 1);
+        assert!(recs[1].tools.is_empty());
         assert_eq!(recs[0].input, 100);
         assert_eq!(recs[0].output, 10);
         assert_eq!(recs[0].model_raw, "unknown");

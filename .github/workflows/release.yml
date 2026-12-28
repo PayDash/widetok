@@ -1,15 +1,19 @@
 name: release
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Owner-approved release tag matching the selected tag ref"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   windows:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && inputs.release_tag == github.ref_name
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +38,7 @@ jobs:
           if-no-files-found: error
 
   macos:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && inputs.release_tag == github.ref_name
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

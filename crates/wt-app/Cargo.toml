@@ -14,3 +14,6 @@ rune = { workspace = true }
 wt-core = { path = "../wt-core" }
 wt-store = { path = "../wt-store" }
 chrono = { workspace = true }
+
+[build-dependencies]
+embed-resource = "3"

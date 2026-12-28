@@ -1,5 +1,6 @@
 //! Local SQLite store: schema, incremental ingest from parser sources, reports.
 
+pub mod allowance;
 pub mod report;
 pub mod sync;
 
@@ -103,6 +104,7 @@ CREATE TABLE IF NOT EXISTS sync_frames (
   imported_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS usage_device ON usage(device_id);
+CREATE INDEX IF NOT EXISTS usage_session ON usage(agent, session_id, device_id, ts_ms);
 ";
 
 #[derive(Debug, Default)]
@@ -118,6 +120,9 @@ pub struct ScanStats {
 pub struct Store {
     conn: Connection,
     device_id: String,
+    hub: Option<sync::Hub>,
+    telegram_cache: Option<sync::TelegramCache>,
+    telegram_batch_time: std::time::Duration,
 }
 
 impl Store {
@@ -125,7 +130,7 @@ impl Store {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
         }
-        let conn = Connection::open(path).map_err(|e| format!("open db: {e}"))?;
+        let mut conn = Connection::open(path).map_err(|e| format!("open db: {e}"))?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| e.to_string())?;
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -139,15 +144,19 @@ impl Store {
             params![SCHEMA_VERSION.to_string()],
         )
         .map_err(|e| e.to_string())?;
-        let device_id = ensure_device_identity(&conn)?;
+        // A CLI scan and the dashboard can open a new store at the same time.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let device_id = ensure_device_identity(&tx)?;
         // Pre-identity databases tagged local rows with the literal 'local'.
-        conn.execute(
+        tx.execute(
             "UPDATE usage SET device_id = ?1 WHERE device_id = 'local'",
             params![device_id],
         )
         .map_err(|e| e.to_string())?;
-        let name = device_name(&conn);
-        conn.execute(
+        let name = device_name(&tx);
+        tx.execute(
             "INSERT INTO devices(device_id, name, platform, last_seen_ms, is_local)
              VALUES (?1, ?2, ?3, ?4, 1)
              ON CONFLICT(device_id) DO UPDATE SET
@@ -156,7 +165,14 @@ impl Store {
             params![device_id, name, platform(), now_ms()],
         )
         .map_err(|e| e.to_string())?;
-        Ok(Store { conn, device_id })
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(Store {
+            conn,
+            device_id,
+            hub: None,
+            telegram_cache: None,
+            telegram_batch_time: std::time::Duration::from_secs(10),
+        })
     }
 
     pub fn conn(&self) -> &Connection {
@@ -204,9 +220,8 @@ impl Store {
             for file in parser.files() {
                 stats.files_seen += 1;
                 let path = file.to_string_lossy().to_string();
-                let (mtime_ns, size) = match std::fs::metadata(&file) {
-                    Ok(m) => (mtime_ns(&m), m.len() as i64),
-                    Err(_) => continue,
+                let Ok((mtime_ns, size)) = source_stamp(&file) else {
+                    continue;
                 };
                 if !full && self.source_fresh(&path, mtime_ns, size, parser.version()) {
                     stats.files_skipped += 1;
@@ -254,18 +269,26 @@ impl Store {
                 }
             }
         }
+        // New bundled prices can cover previously unknown models on unchanged sources.
+        if let Err(e) = self.update_prices(pricing, true) {
+            stats.errors.push(format!("pricing: {e}"));
+        }
         stats
     }
 
     /// Recomputes cost for every row that was priced by us (not reported by the agent).
     pub fn reprice(&mut self, pricing: &Pricing) -> Result<usize, String> {
+        self.update_prices(pricing, false)
+    }
+
+    fn update_prices(&mut self, pricing: &Pricing, missing_only: bool) -> Result<usize, String> {
         let rows: Vec<(String, String, u64, u64, u64, u64)> = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT id, model_raw, input, output, cache_read, cache_write FROM usage WHERE cost_source != 'reported'")
+                .prepare("SELECT id, model_raw, input, output, cache_read, cache_write FROM usage WHERE cost_source != 'reported' AND (NOT ?1 OR cost_source = 'unpriced')")
                 .map_err(|e| e.to_string())?;
             let mapped = stmt
-                .query_map([], |r| {
+                .query_map([missing_only], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -276,20 +299,26 @@ impl Store {
                     ))
                 })
                 .map_err(|e| e.to_string())?;
-            mapped.flatten().collect()
+            mapped
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?
         };
+        if rows.is_empty() {
+            return Ok(0);
+        }
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         let mut changed = 0usize;
         for (id, model, input, output, cache_read, cache_write) in rows {
             let (cost, source) =
                 match pricing.cost_micros(&model, input, output, cache_read, cache_write) {
                     Some(c) => (c, "priced"),
+                    None if missing_only => continue,
                     None => (0, "unpriced"),
                 };
             changed += tx
                 .execute(
-                    "UPDATE usage SET cost_micros = ?2, cost_source = ?3 WHERE id = ?1",
-                    params![id, cost, source],
+                    "UPDATE usage SET cost_micros = ?2, cost_source = ?3 WHERE id = ?1 AND cost_source != 'reported' AND (NOT ?4 OR cost_source = 'unpriced')",
+                    params![id, cost, source, missing_only],
                 )
                 .map_err(|e| e.to_string())?;
         }
@@ -496,6 +525,28 @@ fn local_day(ts_ms: i64) -> (String, i64) {
     }
 }
 
+fn source_stamp(path: &Path) -> std::io::Result<(i64, i64)> {
+    let main = std::fs::metadata(path)?;
+    let mut stamp = (mtime_ns(&main), main.len() as i64);
+    // SQLite can commit to the WAL without touching the database file.
+    if path
+        .extension()
+        .is_some_and(|ext| ext == "db" || ext == "sqlite")
+    {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        match std::fs::metadata(wal) {
+            Ok(meta) => {
+                stamp.0 = stamp.0.wrapping_add(mtime_ns(&meta));
+                stamp.1 += meta.len() as i64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(stamp)
+}
+
 #[cfg(unix)]
 fn mtime_ns(m: &std::fs::Metadata) -> i64 {
     use std::os::unix::fs::MetadataExt;
@@ -510,4 +561,18 @@ fn mtime_ns(m: &std::fs::Metadata) -> i64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+#[test]
+fn sqlite_source_detects_wal_only_writes() {
+    let path = std::env::temp_dir().join(format!("wt-wal-{}.db", std::process::id()));
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x)")
+        .unwrap();
+    let before = source_stamp(&path).unwrap();
+    db.execute("INSERT INTO t VALUES (1)", []).unwrap();
+    assert_ne!(source_stamp(&path).unwrap(), before);
+    drop(db);
+    std::fs::remove_file(path).unwrap();
 }

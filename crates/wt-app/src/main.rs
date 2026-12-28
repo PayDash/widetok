@@ -6,9 +6,17 @@
 // Windows Terminal console next to the window. Debug builds keep the console.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod allowance_ui;
 mod icons;
 mod marks;
+mod sessions;
+mod sync_ui;
 mod theme;
+mod worker;
+use sync_ui::sync_tab;
+use worker::worker;
+use wt_store::allowance::{Allowances, Plan};
+use wt_store::report::{SESSION_PAGE_SIZE, SessionPage};
 
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use icons as ic;
@@ -26,7 +34,7 @@ use std::time::Duration;
 use theme::{Pal, ThemeId};
 use wt_core::Pricing;
 use wt_store::report::{DayPoint, DeviceInfo, Query, Report, Row, ToolRow};
-use wt_store::sync::{self, SyncConfig, SyncOutcome, SyncRole};
+use wt_store::sync::{self, SyncConfig, SyncOutcome, SyncRole, TelegramProgress};
 use wt_store::{Store, default_db_path, pricing_cache_path};
 
 const PERIODS: [u32; 4] = [7, 30, 90, 365];
@@ -61,11 +69,12 @@ enum Tab {
     Devices,
     Tools,
     Sessions,
+    Allowances,
     Sync,
 }
 
 impl Tab {
-    const ALL: [Tab; 8] = [
+    const ALL: [Tab; 9] = [
         Tab::Overview,
         Tab::Agents,
         Tab::Models,
@@ -73,6 +82,7 @@ impl Tab {
         Tab::Devices,
         Tab::Tools,
         Tab::Sessions,
+        Tab::Allowances,
         Tab::Sync,
     ];
 
@@ -85,6 +95,7 @@ impl Tab {
             Tab::Devices => "devices",
             Tab::Tools => "tools",
             Tab::Sessions => "sessions",
+            Tab::Allowances => "allowances",
             Tab::Sync => "sync",
         }
     }
@@ -98,6 +109,7 @@ impl Tab {
             Tab::Devices => "Devices",
             Tab::Tools => "Tools",
             Tab::Sessions => "Sessions",
+            Tab::Allowances => "Allowances",
             Tab::Sync => "Sync",
         }
     }
@@ -111,6 +123,7 @@ impl Tab {
             Tab::Devices => &ic::DEVICES,
             Tab::Tools => &ic::TOOLS,
             Tab::Sessions => &ic::SESSIONS,
+            Tab::Allowances => &ic::TOKENS,
             Tab::Sync => &ic::SYNC,
         }
     }
@@ -139,9 +152,26 @@ impl Metric {
 }
 
 enum Job {
-    Load { query: Query },
-    Scan { query: Query, full: bool },
-    Sync { action: SyncAction, query: Query },
+    Load {
+        query: Query,
+    },
+    Sessions {
+        query: Query,
+        search: String,
+        page: usize,
+    },
+    SavePlan {
+        agent: String,
+        plan: Option<Plan>,
+    },
+    Scan {
+        query: Query,
+        full: bool,
+    },
+    Sync {
+        action: SyncAction,
+        query: Query,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,14 +200,24 @@ struct SyncUpdate {
 
 enum Msg {
     Loaded(Box<Report>),
+    Sessions {
+        query: Query,
+        search: String,
+        page: usize,
+        result: Result<SessionPage, String>,
+    },
+    Allowances(Result<Allowances, String>),
     Scanned(ScanInfo),
     Synced(Box<SyncUpdate>),
+    TelegramProgress(TelegramProgress),
     Failed(String),
 }
 
 #[derive(Clone, Default, Debug)]
 struct ScanInfo {
     inserted: usize,
+    completed_ms: Option<i64>,
+    error: Option<String>,
 }
 
 type WakeSlot = Arc<Mutex<Option<Waker>>>;
@@ -193,6 +233,15 @@ struct App {
     sidebar_open: bool,
     report: Option<Report>,
     scan: Option<ScanInfo>,
+    session_search: TextEdit,
+    session_page: usize,
+    session_results: Option<SessionPage>,
+    session_detail: Option<String>,
+    allowances: Allowances,
+    allowance_agent: String,
+    allowance_day: TextEdit,
+    allowance_cap: TextEdit,
+    allowance_error: Option<String>,
     scanning: bool,
     loading: bool,
     error: Option<String>,
@@ -203,6 +252,7 @@ struct App {
     sync: Option<SyncConfig>,
     sync_busy: bool,
     sync_last: Option<SyncOutcome>,
+    telegram_progress: Option<TelegramProgress>,
     sync_error: Option<String>,
     sync_folder: TextEdit,
     sync_code_input: TextEdit,
@@ -226,7 +276,31 @@ impl App {
         self.report.as_ref().filter(|r| r.matches(&query))
     }
 
+    fn select_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        if tab == Tab::Sessions {
+            self.load_sessions(0);
+        }
+    }
+
+    fn load_sessions(&mut self, page: usize) {
+        self.session_page = page;
+        self.session_detail = None;
+        self.session_results = None;
+        self.request_sessions();
+    }
+
+    fn request_sessions(&self) {
+        let _ = self.jobs.send(Job::Sessions {
+            query: self.query(),
+            search: self.session_search.text.trim().to_string(),
+            page: self.session_page,
+        });
+    }
+
     fn reload(&mut self) {
+        self.session_page = 0;
+        self.session_results = None;
         self.loading = true;
         if self
             .jobs
@@ -353,10 +427,8 @@ impl App {
             return;
         }
         if chat.is_empty() {
-            self.sync_error = Some(
-                "Enter the private channel: its @username or an id like -1001234567890."
-                    .to_string(),
-            );
+            self.sync_error =
+                Some("Right-click a channel post and paste its message link here.".to_string());
             return;
         }
         self.send_sync(SyncAction::TelegramCreate { token, chat });
@@ -406,15 +478,56 @@ impl App {
                         Msg::Loaded(rep) => {
                             if rep.matches(&self.query()) {
                                 self.report = Some(*rep);
+                                if self.tab == Tab::Sessions {
+                                    self.request_sessions();
+                                }
                                 self.loading = false;
                                 self.error = None;
                             }
                         }
+                        Msg::Sessions {
+                            query,
+                            search,
+                            page,
+                            result,
+                        } => {
+                            if query == self.query()
+                                && search == self.session_search.text.trim()
+                                && page == self.session_page
+                            {
+                                match result {
+                                    Ok(result) if page > 0 && result.rows.is_empty() => {
+                                        self.load_sessions(0)
+                                    }
+                                    Ok(result) => self.session_results = Some(result),
+                                    Err(err) => self.error = Some(err),
+                                }
+                            }
+                        }
+                        Msg::Allowances(result) => match result {
+                            Ok(data) => {
+                                let first = self.allowances.counters.is_empty()
+                                    && !data.counters.is_empty();
+                                self.allowances = data;
+                                if first
+                                    && self.allowance_cap.text.is_empty()
+                                    && self.allowance_day.text == "1"
+                                {
+                                    self.select_plan(&self.allowance_agent.clone());
+                                }
+                            }
+                            Err(e) => self.allowance_error = Some(e),
+                        },
                         Msg::Scanned(info) => {
                             self.scanning = false;
                             self.scan = Some(info);
                         }
+                        Msg::TelegramProgress(progress) => {
+                            self.telegram_progress = Some(progress);
+                            self.sync_error = None;
+                        }
                         Msg::Synced(update) => {
+                            self.telegram_progress = None;
                             let had = self.sync.is_some();
                             self.sync_busy = false;
                             self.sync = update.config;
@@ -445,7 +558,8 @@ impl App {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    if self.scanning || self.loading {
+                    if self.scanning || self.loading || self.sync_busy {
+                        self.sync_busy = false;
                         self.scanning = false;
                         self.loading = false;
                         self.error = Some("Background worker stopped.".to_string());
@@ -483,7 +597,10 @@ fn save_theme(theme: ThemeId) {
 fn initial_report(days: u32) -> Option<Report> {
     let db = default_db_path();
     if !db.is_file() {
-        return None;
+        return Some(Report {
+            days,
+            ..Report::default()
+        });
     }
     Store::open(&db).ok()?.report(days).ok()
 }
@@ -492,7 +609,8 @@ fn init() -> App {
     let (job_tx, job_rx) = mpsc::channel::<Job>();
     let (msg_tx, msg_rx) = mpsc::channel::<Msg>();
     let waker_slot: WakeSlot = Arc::new(Mutex::new(None));
-    {
+    let headless = rune::is_headless();
+    if !headless {
         let slot = Arc::clone(&waker_slot);
         let _ = std::thread::Builder::new()
             .name("wt-worker".to_string())
@@ -508,9 +626,18 @@ fn init() -> App {
         theme,
         saved_theme: theme,
         sidebar_open: true,
-        report: initial_report(30),
+        report: headless.then(|| initial_report(30)).flatten(),
         scan: None,
-        // setup() flips this on and queues the startup scan; headless scenes stay idle.
+        session_search: TextEdit::default(),
+        session_page: 0,
+        session_results: None,
+        session_detail: None,
+        allowances: Allowances::default(),
+        allowance_agent: "codex".into(),
+        allowance_day: TextEdit::new("1"),
+        allowance_cap: TextEdit::default(),
+        allowance_error: None,
+        // Only the live window queues the startup scan.
         scanning: false,
         loading: false,
         error: None,
@@ -521,6 +648,7 @@ fn init() -> App {
         sync: sync::load_config(),
         sync_busy: false,
         sync_last: None,
+        telegram_progress: None,
         sync_error: None,
         sync_folder: TextEdit::default(),
         sync_code_input: TextEdit::default(),
@@ -533,17 +661,40 @@ fn init() -> App {
 
 /// Rasterized hourglass logo for the window, taskbar and Dock icon.
 fn app_icon_png() -> Option<Vec<u8>> {
-    let opts = rune::SvgRasterOptions::new(512);
+    const CANVAS: u32 = 512;
+    // The macOS Dock expects a transparent border around the visible tile.
+    let side = if cfg!(target_os = "macos") {
+        416
+    } else {
+        CANVAS
+    };
+    let opts = rune::SvgRasterOptions::new(side);
     let (w, h, rgba) = rune::svg_rgba_with_options(marks::LOGO_SVG, &opts).ok()?;
-    rune::encode_png_rgba8(w, h, &rgba).ok()
+    if w == CANVAS && h == CANVAS {
+        return rune::encode_png_rgba8(w, h, &rgba).ok();
+    }
+    let mut padded = vec![0; (CANVAS * CANVAS * 4) as usize];
+    let x = (CANVAS - w) / 2;
+    let y = (CANVAS - h) / 2;
+    for (row, pixels) in rgba.chunks_exact((w * 4) as usize).enumerate() {
+        let offset = ((y as usize + row) * CANVAS as usize + x as usize) * 4;
+        padded[offset..offset + pixels.len()].copy_from_slice(pixels);
+    }
+    rune::encode_png_rgba8(CANVAS, CANVAS, &padded).ok()
 }
 
 fn setup(s: &mut App, waker: Waker) {
     if let Ok(mut guard) = s.waker_slot.lock() {
         *guard = Some(waker);
     }
-    // WIDETOK_NO_AUTOSCAN keeps headless snapshots in the resting state.
-    if std::env::var_os("WIDETOK_NO_AUTOSCAN").is_none() {
+    if rune::is_headless() {
+        return;
+    }
+    let autoscan = std::env::var_os("WIDETOK_NO_AUTOSCAN").is_none();
+    if s.report.is_none() && (!autoscan || default_db_path().is_file()) {
+        s.reload();
+    }
+    if autoscan {
         s.start_scan(false);
     }
 }
@@ -556,211 +707,6 @@ fn poll(s: &mut App, _t: f64, _tx: &mut Tx) -> bool {
         changed = true;
     }
     changed
-}
-
-fn deliver(out: &Sender<Msg>, slot: &WakeSlot, msg: Msg) {
-    if out.send(msg).is_ok() {
-        let waker = slot.lock().ok().and_then(|g| g.clone());
-        if let Some(wake) = waker {
-            wake();
-        }
-    }
-}
-
-fn ensure_store<'a>(slot: &'a mut Option<Store>, db: &Path) -> Result<&'a mut Store, String> {
-    match slot {
-        Some(s) => Ok(s),
-        None => {
-            let s = Store::open(db)?;
-            Ok(slot.insert(s))
-        }
-    }
-}
-
-fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
-    let db = default_db_path();
-    let mut store: Option<Store> = None;
-    let mut pricing: Option<Pricing> = None;
-    let mut config: Option<SyncConfig> = sync::load_config();
-    let mut last_query = Query::days(30);
-    loop {
-        let job = match jobs.recv_timeout(Duration::from_secs(15)) {
-            Ok(job) => job,
-            Err(RecvTimeoutError::Timeout) => {
-                // Quiet background sync: only wake the UI when something moved.
-                let Some(cfg) = config.clone() else { continue };
-                let Ok(s) = ensure_store(&mut store, &db) else {
-                    continue;
-                };
-                if let Ok(outcome) = sync::sync_store(s, &cfg)
-                    && (outcome.exported_records + outcome.imported_records > 0
-                        || !outcome.errors.is_empty())
-                {
-                    deliver(
-                        &out,
-                        &slot,
-                        Msg::Synced(Box::new(SyncUpdate {
-                            config: Some(cfg),
-                            outcome: Some(outcome),
-                            error: None,
-                        })),
-                    );
-                    if let Ok(report) = s.report_query(&last_query) {
-                        deliver(&out, &slot, Msg::Loaded(Box::new(report)));
-                    }
-                }
-                continue;
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
-        match job {
-            Job::Load { query } => {
-                last_query = query.clone();
-                let res = ensure_store(&mut store, &db).and_then(|s| s.report_query(&query));
-                match res {
-                    Ok(report) => deliver(&out, &slot, Msg::Loaded(Box::new(report))),
-                    Err(e) => deliver(&out, &slot, Msg::Failed(format!("load report: {e}"))),
-                }
-            }
-            Job::Scan { query, full } => {
-                last_query = query.clone();
-                let price = pricing.get_or_insert_with(|| {
-                    Pricing::load_cache(&pricing_cache_path()).unwrap_or_else(Pricing::bundled)
-                });
-                let res = ensure_store(&mut store, &db).and_then(|s| {
-                    let stats = s.scan(price, full);
-                    let synced = config
-                        .clone()
-                        .map(|cfg| (cfg.clone(), sync::sync_store(s, &cfg)));
-                    let report = s.report_query(&query)?;
-                    Ok((stats, synced, report))
-                });
-                match res {
-                    Ok((stats, synced, report)) => {
-                        deliver(
-                            &out,
-                            &slot,
-                            Msg::Scanned(ScanInfo {
-                                inserted: stats.inserted,
-                            }),
-                        );
-                        if let Some((cfg, outcome)) = synced {
-                            let update = match outcome {
-                                Ok(outcome) => SyncUpdate {
-                                    config: Some(cfg),
-                                    outcome: Some(outcome),
-                                    error: None,
-                                },
-                                Err(e) => SyncUpdate {
-                                    config: Some(cfg),
-                                    outcome: None,
-                                    error: Some(format!("sync: {e}")),
-                                },
-                            };
-                            deliver(&out, &slot, Msg::Synced(Box::new(update)));
-                        }
-                        deliver(&out, &slot, Msg::Loaded(Box::new(report)));
-                    }
-                    Err(e) => deliver(&out, &slot, Msg::Failed(format!("scan: {e}"))),
-                }
-            }
-            Job::Sync { action, query } => {
-                last_query = query.clone();
-                let mut update = SyncUpdate {
-                    config: config.clone(),
-                    outcome: None,
-                    error: None,
-                };
-                let mut reload = false;
-                let res = ensure_store(&mut store, &db).and_then(|s| {
-                    match action {
-                        SyncAction::Host => {
-                            let (cfg, _) = sync::create_direct_vault()?;
-                            sync::save_config(&cfg)?;
-                            s.reset_sync()?;
-                            config = Some(cfg.clone());
-                            update.config = Some(cfg.clone());
-                            update.outcome = Some(sync::sync_store(s, &cfg)?);
-                            reload = true;
-                        }
-                        SyncAction::JoinDirect { code } => {
-                            let cfg = sync::join_direct_vault(&code)?;
-                            sync::save_config(&cfg)?;
-                            s.reset_sync()?;
-                            config = Some(cfg.clone());
-                            update.config = Some(cfg.clone());
-                            update.outcome = Some(sync::sync_store(s, &cfg)?);
-                            reload = true;
-                        }
-                        SyncAction::TelegramCreate { token, chat } => {
-                            let (cfg, _) = sync::create_telegram_vault(&token, &chat)?;
-                            sync::save_config(&cfg)?;
-                            s.reset_sync()?;
-                            config = Some(cfg.clone());
-                            update.config = Some(cfg.clone());
-                            update.outcome = Some(sync::sync_store(s, &cfg)?);
-                            reload = true;
-                        }
-                        SyncAction::TelegramJoin { code } => {
-                            let cfg = sync::join_telegram_vault(&code)?;
-                            sync::save_config(&cfg)?;
-                            s.reset_sync()?;
-                            config = Some(cfg.clone());
-                            update.config = Some(cfg.clone());
-                            update.outcome = Some(sync::sync_store(s, &cfg)?);
-                            reload = true;
-                        }
-                        SyncAction::Create { folder } => {
-                            let (cfg, _) = sync::create_vault(Path::new(&folder))?;
-                            sync::save_config(&cfg)?;
-                            s.reset_sync()?;
-                            config = Some(cfg.clone());
-                            update.config = Some(cfg.clone());
-                            update.outcome = Some(sync::sync_store(s, &cfg)?);
-                            reload = true;
-                        }
-                        SyncAction::Join { folder, code } => {
-                            let cfg = sync::join_vault(Path::new(&folder), &code)?;
-                            sync::save_config(&cfg)?;
-                            s.reset_sync()?;
-                            config = Some(cfg.clone());
-                            update.config = Some(cfg.clone());
-                            update.outcome = Some(sync::sync_store(s, &cfg)?);
-                            reload = true;
-                        }
-                        SyncAction::Run => {
-                            let cfg = config
-                                .clone()
-                                .ok_or_else(|| "Not connected to a vault.".to_string())?;
-                            update.outcome = Some(sync::sync_store(s, &cfg)?);
-                            reload = true;
-                        }
-                        SyncAction::Leave => {
-                            sync::clear_config()?;
-                            s.reset_sync()?;
-                            config = None;
-                            update.config = None;
-                            update.outcome = None;
-                            reload = true;
-                        }
-                    }
-                    Ok(())
-                });
-                if let Err(e) = res {
-                    update.config = config.clone();
-                    update.error = Some(e);
-                }
-                deliver(&out, &slot, Msg::Synced(Box::new(update)));
-                if reload {
-                    let res = ensure_store(&mut store, &db).and_then(|s| s.report_query(&query));
-                    match res {
-                        Ok(report) => deliver(&out, &slot, Msg::Loaded(Box::new(report))),
-                        Err(e) => deliver(&out, &slot, Msg::Failed(format!("load report: {e}"))),
-                    }
-                }
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -882,11 +828,9 @@ fn friendly_range(from: &str, to: &str) -> String {
 
 /// Today's usage bucket and yesterday's, from the report's daily series.
 fn today_stats(r: &Report) -> (DayPoint, Option<DayPoint>) {
-    let now = Local::now();
-    let today = now.format("%Y-%m-%d").to_string();
-    let yday = (now - chrono::Duration::days(1))
-        .format("%Y-%m-%d")
-        .to_string();
+    let now = Local::now().date_naive();
+    let today = now.to_string();
+    let yday = (now - chrono::Days::new(1)).to_string();
     let cur = r
         .daily
         .iter()
@@ -1300,7 +1244,7 @@ fn nav_item(tab: Tab, active: bool, open: bool, p: &Pal) -> El {
         .role("button")
         .label(tab.title())
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut App, _: &mut Tx| s.tab = tab);
+        .on_press(move |s: &mut App, _: &mut Tx| s.select_tab(tab));
     if open {
         item = item
             .w_full()
@@ -1458,6 +1402,7 @@ fn sidebar_el(s: &App, p: &Pal, narrow: bool) -> El {
     let width = if open { SIDEBAR_W } else { RAIL_W };
     let pad = if open { 16.0 } else { 12.0 };
     let mut bar = col()
+        .key(if open { "sidebar" } else { "rail" })
         .w(width)
         .h_full()
         .padding(pad)
@@ -1635,7 +1580,8 @@ fn filter_chip(
 /// Device + agent filter chips. Choices come from the period's facets so the
 /// bar never lists a device or agent that has nothing to show.
 fn filter_bar_el(s: &App, p: &Pal) -> El {
-    let report = s.report_current();
+    // Keep filter choices available while the next report is loading.
+    let report = s.report.as_ref();
     let agents: Vec<String> = report.map(|r| r.facets.agents.clone()).unwrap_or_default();
     let devices: Vec<DeviceInfo> = report.map(|r| r.facets.devices.clone()).unwrap_or_default();
     let label_style = || TextStyle::new(9.5, 600.0).tracking(1.1);
@@ -1822,16 +1768,19 @@ fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32, narrow: bool) -> E
         Some(r) => friendly_range(&r.from_day, &r.to_day),
         None => period_name(s.period),
     };
-    let updated = match current {
-        Some(r) => format!("Updated {}", fmt_clock(r.generated_at_ms)),
-        None => String::new(),
-    };
-    let mut right = row().gap(12.0).items_center();
+    let updated = s
+        .scan
+        .as_ref()
+        .and_then(|info| info.completed_ms)
+        .map(|ts| format!("Scanned {}", fmt_clock(ts)))
+        .unwrap_or_default();
+    let mut right = row().key("titlebar-actions").gap(12.0).items_center();
     if let Some(info) = &s.scan
         && info.inserted > 0
         && !narrow
     {
-        right = right.child(pill(&format!("+{} new", info.inserted), p.positive));
+        right =
+            right.child(pill(&format!("+{} new", info.inserted), p.positive).key("scan-result"));
     }
     let tab = row()
         .h(34.0)
@@ -1864,7 +1813,7 @@ fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32, narrow: bool) -> E
                 .color(p.text_secondary)
                 .single_line(),
         );
-    let mut bar = row()
+    let bar = row()
         .key("titlebar")
         .w_full()
         .h(BAR_H)
@@ -1882,19 +1831,26 @@ fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32, narrow: bool) -> E
             ],
         )
         .window_drag_thresholded()
-        .child(sidebar_toggle(s.sidebar_open && !narrow, p))
+        .child(if narrow {
+            el().key("rail-spacer")
+        } else {
+            sidebar_toggle(s.sidebar_open, p)
+        })
         .child(tab);
-    if !narrow {
-        bar = bar.child(
+    let bar = if narrow {
+        bar
+    } else {
+        bar.child(
             text(caption)
+                .key("period-caption")
                 .font(TextStyle::new(12.0, 400.0))
                 .color(p.text_secondary)
                 .single_line(),
-        );
-    }
+        )
+    };
     bar.child(el().grow(1.0).min_w(0.0)).child(
         right
-            .child(if narrow {
+            .child(if updated.is_empty() {
                 el()
             } else {
                 text(updated)
@@ -1902,7 +1858,11 @@ fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32, narrow: bool) -> E
                     .color(p.text_muted)
                     .single_line()
             })
-            .child(period_picker(s.period, p))
+            .child(if s.tab == Tab::Allowances {
+                el()
+            } else {
+                period_picker(s.period, p)
+            })
             .child(scan_button(s, p)),
     )
 }
@@ -2293,11 +2253,15 @@ fn stat_row(r: &Report, p: &Pal, narrow: bool) -> El {
     let days = r.days;
     let hint = format!("vs prev {days}d");
     let (tok_t, tok_c) = delta_chip(delta(t.tokens as f64, prev.tokens as f64), false, p);
-    let (cost_t, cost_c) = delta_chip(
-        delta(t.cost_micros as f64, prev.cost_micros as f64),
-        true,
-        p,
-    );
+    let (cost_t, cost_c) = if t.unpriced_calls > 0 {
+        (format!("{} unpriced", fmt_int(t.unpriced_calls)), p.warning)
+    } else {
+        delta_chip(
+            delta(t.cost_micros as f64, prev.cost_micros as f64),
+            true,
+            p,
+        )
+    };
     let (call_t, call_c) = delta_chip(delta(t.calls as f64, prev.calls as f64), false, p);
     let active_pct = if days > 0 {
         (t.active_days * 100 / u64::from(days)).min(100)
@@ -2322,7 +2286,11 @@ fn stat_row(r: &Report, p: &Pal, narrow: bool) -> El {
             &fmt_usd(t.cost_micros),
             &cost_t,
             cost_c,
-            &hint,
+            if t.unpriced_calls > 0 {
+                "Known costs only"
+            } else {
+                &hint
+            },
             &ic::COST,
             p.violet,
             p,
@@ -2987,9 +2955,9 @@ fn sessions_card(r: &Report, s: &App, p: &Pal) -> El {
             .cursor(Cursor::Pointer)
             .hover_fill(p.card.alpha(0.8))
             .press_scale(0.98)
-            .on_press(|s: &mut App, _: &mut Tx| s.tab = Tab::Sessions)
+            .on_press(|s: &mut App, _: &mut Tx| s.select_tab(Tab::Sessions))
             .child(
-                text(match r.sessions.len() {
+                text(match r.session_count {
                     n if n > 6 => format!("All {n} sessions"),
                     _ => "All sessions".to_string(),
                 })
@@ -3442,161 +3410,6 @@ fn tools_tab(r: &Report, p: &Pal) -> El {
         .child(tools_card(r, true, "tools-full", p))
 }
 
-fn sessions_tab(r: &Report, s: &App, p: &Pal) -> El {
-    let total_tokens: u64 = r.sessions.iter().map(|x| x.tokens).sum();
-    let mut table = card("sessions-table", p.primary, p).gap(0.0).child(
-        row()
-            .w_full()
-            .h(30.0)
-            .gap(10.0)
-            .items_center()
-            .px(6.0)
-            .child(th("AGENT", Some(134.0), false, false, p))
-            .child(th("PROJECT", None, true, false, p))
-            .child(th("MODEL", Some(190.0), false, false, p))
-            .child(th("WHEN", Some(118.0), false, false, p))
-            .child(th("TOKENS", Some(78.0), false, true, p))
-            .child(th("COST", Some(82.0), false, true, p))
-            .child(th("CALLS", Some(52.0), false, true, p)),
-    );
-    if r.sessions.is_empty() {
-        table = table
-            .child(el().h(8.0))
-            .child(empty_note("No sessions in this period.", p));
-    }
-    for ses in &r.sessions {
-        let tint = agent_tint(&ses.agent, p);
-        let name = agent_name(&ses.agent);
-        let mut chip = row()
-            .h(26.0)
-            .pl(5.0)
-            .pr(8.0)
-            .gap(6.0)
-            .items_center()
-            .radius(8.0)
-            .fill(tint.alpha(0.10))
-            .border(1.0, tint.alpha(0.22));
-        chip = match s.marks.agent(&ses.agent) {
-            Some(im) => chip.child(img_el(im, 16.0)),
-            None => chip.child(el().size(6.0, 6.0).radius(3.0).fill(tint)),
-        };
-        chip = chip.child(
-            text(name)
-                .font(TextStyle::new(11.5, 600.0))
-                .color(tint)
-                .single_line(),
-        );
-        let model = if ses.model.is_empty() {
-            "unknown".to_string()
-        } else {
-            ses.model.clone()
-        };
-        let model_mark = s.marks.get(marks::model_mark(&ses.model));
-        let mut model_chip = row()
-            .h(24.0)
-            .px(7.0)
-            .gap(5.0)
-            .items_center()
-            .radius(7.0)
-            .fill(p.bg.alpha(0.6))
-            .border(1.0, p.border_soft);
-        if let Some(im) = model_mark {
-            model_chip = model_chip.child(img_el(im, 13.0));
-        }
-        table = table.child(
-            row()
-                .w_full()
-                .h(48.0)
-                .gap(10.0)
-                .items_center()
-                .px(6.0)
-                .radius(8.0)
-                .child(row().w(134.0).child(chip))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(if ses.project.is_empty() {
-                                "No project".to_string()
-                            } else {
-                                ses.project.clone()
-                            })
-                            .font(st_name())
-                            .color(p.text)
-                            .truncate(),
-                        )
-                        .child(
-                            text(ses.device.clone())
-                                .font(TextStyle::new(10.5, 400.0))
-                                .color(p.text_muted)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    row().w(190.0).child(
-                        model_chip.child(
-                            text(model)
-                                .font(st_mono(10.5, 500.0))
-                                .color(p.text_secondary)
-                                .truncate(),
-                        ),
-                    ),
-                )
-                .child(
-                    text(fmt_when(ses.ts_ms))
-                        .font(st_caption())
-                        .color(p.text_secondary)
-                        .w(118.0)
-                        .single_line(),
-                )
-                .child(
-                    text(fmt_tokens(ses.tokens))
-                        .font(st_num())
-                        .color(p.text_secondary)
-                        .w(78.0)
-                        .align(Align::End)
-                        .single_line(),
-                )
-                .child(
-                    text(fmt_usd(ses.cost_micros))
-                        .font(st_num())
-                        .color(if ses.cost_micros > 0 {
-                            p.text
-                        } else {
-                            p.text_muted
-                        })
-                        .w(82.0)
-                        .align(Align::End)
-                        .single_line(),
-                )
-                .child(
-                    text(fmt_int(ses.calls))
-                        .font(st_num())
-                        .color(p.text_muted)
-                        .w(52.0)
-                        .align(Align::End)
-                        .single_line(),
-                ),
-        );
-    }
-    col()
-        .key("tab-sessions")
-        .w_full()
-        .gap(16.0)
-        .child(tab_hero(
-            "Sessions",
-            "Latest activity across every agent",
-            &ic::SESSIONS,
-            p.primary,
-            &fmt_tokens(total_tokens),
-            "tokens in recent sessions",
-            p,
-        ))
-        .child(table)
-}
-
 // ---------------------------------------------------------------------------
 // Devices + Sync tabs
 // ---------------------------------------------------------------------------
@@ -3617,734 +3430,6 @@ fn devices_tab(r: &Report, s: &App, p: &Pal) -> El {
         s,
         p,
     )
-}
-
-fn sync_primary_button(
-    key: &'static str,
-    label: &str,
-    on_press: impl Fn(&mut App, &mut Tx) + 'static,
-    p: &Pal,
-) -> El {
-    row()
-        .key(key)
-        .role("button")
-        .label(label.to_string())
-        .h(40.0)
-        .px(16.0)
-        .center()
-        .radius(10.0)
-        .cursor(Cursor::Pointer)
-        .on_press(on_press)
-        .fill(p.primary)
-        .linear_gradient(
-            PI,
-            [(0.0, p.primary_hi), (0.45, p.primary), (1.0, p.primary_lo)],
-        )
-        .border(1.0, p.primary_hi.alpha(0.45))
-        .hover_brightness(1.08)
-        .press_scale(0.97)
-        .child(
-            text(label.to_string())
-                .font(TextStyle::new(12.5, 700.0))
-                .color(p.on_primary)
-                .single_line(),
-        )
-}
-
-fn sync_ghost_button(
-    key: &'static str,
-    label: &str,
-    tone: Color,
-    on_press: impl Fn(&mut App, &mut Tx) + 'static,
-    p: &Pal,
-) -> El {
-    row()
-        .key(key)
-        .role("button")
-        .label(label.to_string())
-        .h(40.0)
-        .px(14.0)
-        .center()
-        .radius(10.0)
-        .cursor(Cursor::Pointer)
-        .on_press(on_press)
-        .fill(p.card)
-        .border(1.0, p.border)
-        .hover_fill(p.raised)
-        .hover_border(p.border_hi)
-        .press_scale(0.97)
-        .child(
-            text(label.to_string())
-                .font(TextStyle::new(12.5, 600.0))
-                .color(tone)
-                .single_line(),
-        )
-}
-
-fn sync_status_line(s: &App, p: &Pal) -> El {
-    let mut line = row().w_full().items_center().gap(8.0);
-    if s.sync_busy {
-        line = line
-            .child(
-                svg_icon(&ic::SYNC, 15.0)
-                    .color(p.warning)
-                    .looping(LoopSpec::rotation(1.1).essential(true)),
-            )
-            .child(
-                text("Syncing encrypted shards…")
-                    .font(st_caption())
-                    .color(p.text_secondary)
-                    .single_line(),
-            );
-    } else if let Some(err) = &s.sync_error {
-        line = line.child(
-            text(format!("Sync problem: {}", tail(err, 240)))
-                .font(TextStyle::new(12.0, 500.0))
-                .color(p.negative)
-                .wrap(),
-        );
-    } else if let Some(out) = &s.sync_last {
-        line = line.child(
-            text(format!("Last sync · {}", out.one_line()))
-                .font(st_caption())
-                .color(p.text_secondary)
-                .single_line(),
-        );
-    }
-    line
-}
-
-/// Single-line field with natural line height and breathing room around the caret.
-fn sync_field(
-    key: &'static str,
-    label: &str,
-    placeholder: &str,
-    edit: &TextEdit,
-    p: &Pal,
-    set: fn(&mut App) -> &mut TextEdit,
-) -> El {
-    let text_style = TextStyle::new(13.5, 400.0);
-    text_input(edit, text_style)
-        .key(key)
-        .label(label.to_string())
-        .single_line()
-        .placeholder(placeholder.to_string(), p.text_muted.alpha(0.85))
-        .placeholder_font(TextStyle::new(12.5, 400.0))
-        .color(p.text)
-        .caret(p.primary_hi, p.primary.alpha(0.3))
-        .grow(1.0)
-        .min_w(0.0)
-        .px(14.0)
-        .py(10.0)
-        .radius(10.0)
-        .fill(p.bg.alpha(0.72))
-        .border(1.0, p.border)
-        .on_edit(set)
-}
-
-fn sync_setup_card(s: &App, p: &Pal) -> El {
-    let code_input = sync_field(
-        "sync-code",
-        "Pairing code",
-        match s.sync_mode {
-            SyncMode::Direct => "Paste the pairing code from the host computer",
-            _ => "Paste the pairing code from the other computer",
-        },
-        &s.sync_code_input,
-        p,
-        |s: &mut App| &mut s.sync_code_input,
-    );
-
-    match s.sync_mode {
-        SyncMode::Folder => {
-            let folder_input = sync_field(
-                "sync-folder",
-                "Vault folder path",
-                "Path to a folder your cloud drive syncs",
-                &s.sync_folder,
-                p,
-                |s: &mut App| &mut s.sync_folder,
-            );
-            card("sync-setup", p.primary, p)
-                .gap(10.0)
-                .child(card_header(
-                    "Sync through a cloud folder",
-                    "Point both computers at the same folder your cloud drive already syncs — Google Drive, OneDrive, iCloud Drive, Dropbox or Syncthing. Widetok writes only encrypted files there.",
-                    p,
-                ))
-                .child(el().h(4.0))
-                .child(section_label("VAULT FOLDER PATH", p))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .items_center()
-                        .child(folder_input)
-                        .child(sync_primary_button(
-                            "sync-create",
-                            "Create vault",
-                            |s: &mut App, _: &mut Tx| s.sync_create(),
-                            p,
-                        )),
-                )
-                .child(
-                    text("On your first computer choose Create vault. You'll get a pairing code to paste on the next one.")
-                        .font(st_caption())
-                        .color(p.text_muted)
-                        .wrap(),
-                )
-                .child(el().h(2.0))
-                .child(hairline(p))
-                .child(el().h(2.0))
-                .child(section_label("JOIN A VAULT FROM ANOTHER COMPUTER", p))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .items_center()
-                        .child(code_input)
-                        .child(sync_ghost_button(
-                            "sync-join",
-                            "Join vault",
-                            p.primary_hi,
-                            |s: &mut App, _: &mut Tx| s.sync_join(),
-                            p,
-                        )),
-                )
-                .child(
-                    text("Enter the same cloud folder path on both computers, then paste the pairing code.")
-                        .font(st_caption())
-                        .color(p.text_muted)
-                        .wrap(),
-                )
-                .child(sync_status_line(s, p))
-                .child(
-                    row()
-                        .pt(4.0)
-                        .gap(4.0)
-                        .flex_wrap()
-                        .child(sync_ghost_button(
-                            "sync-mode-toggle",
-                            "Use direct sync instead",
-                            p.text_secondary,
-                            |s: &mut App, _: &mut Tx| {
-                                s.sync_mode = SyncMode::Direct;
-                                s.sync_error = None;
-                            },
-                            p,
-                        ))
-                        .child(sync_ghost_button(
-                            "sync-mode-telegram",
-                            "Use Telegram instead",
-                            p.text_secondary,
-                            |s: &mut App, _: &mut Tx| {
-                                s.sync_mode = SyncMode::Telegram;
-                                s.sync_error = None;
-                            },
-                            p,
-                        )),
-                )
-        }
-        SyncMode::Telegram => {
-            let token_input = sync_field(
-                "sync-telegram-token",
-                "Bot token",
-                "Token from @BotFather, like 123456789:AAE...",
-                &s.sync_token,
-                p,
-                |s: &mut App| &mut s.sync_token,
-            );
-            let chat_input = sync_field(
-                "sync-telegram-chat",
-                "Channel or chat ID",
-                "@yourchannel or -1001234567890",
-                &s.sync_chat,
-                p,
-                |s: &mut App| &mut s.sync_chat,
-            );
-            card("sync-setup", p.primary, p)
-                .gap(10.0)
-                .child(card_header(
-                    "Sync through Telegram",
-                    "Create a bot with @BotFather and a private channel, add the bot as an admin, then connect it here. Widetok stores only encrypted files in that channel — no cloud drive or server of ours.",
-                    p,
-                ))
-                .child(el().h(4.0))
-                .child(section_label("BOT TOKEN", p))
-                .child(token_input)
-                .child(section_label("PRIVATE CHANNEL OR CHAT ID", p))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .items_center()
-                        .flex_wrap()
-                        .child(chat_input)
-                        .child(sync_primary_button(
-                            "sync-telegram-create",
-                            "Connect Telegram",
-                            |s: &mut App, _: &mut Tx| s.sync_telegram_create(),
-                            p,
-                        )),
-                )
-                .child(
-                    text("Use a channel dedicated to Widetok. The bot needs permission to post and pin messages; the pinned message holds the frame index.")
-                        .font(st_caption())
-                        .color(p.text_muted)
-                        .wrap(),
-                )
-                .child(el().h(2.0))
-                .child(hairline(p))
-                .child(el().h(2.0))
-                .child(section_label("JOIN A TELEGRAM VAULT FROM ANOTHER COMPUTER", p))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .items_center()
-                        .child(code_input)
-                        .child(sync_ghost_button(
-                            "sync-telegram-join",
-                            "Join with code",
-                            p.primary_hi,
-                            |s: &mut App, _: &mut Tx| s.sync_telegram_join(),
-                            p,
-                        )),
-                )
-                .child(
-                    text("Paste the pairing code from the computer that connected Telegram. It already includes the bot and channel, so there is nothing else to enter.")
-                        .font(st_caption())
-                        .color(p.text_muted)
-                        .wrap(),
-                )
-                .child(sync_status_line(s, p))
-                .child(
-                    row().pt(4.0).gap(4.0).flex_wrap().child(sync_ghost_button(
-                        "sync-mode-toggle",
-                        "Use direct sync instead",
-                        p.text_secondary,
-                        |s: &mut App, _: &mut Tx| {
-                            s.sync_mode = SyncMode::Direct;
-                            s.sync_error = None;
-                        },
-                        p,
-                    )),
-                )
-        }
-        SyncMode::Direct => card("sync-setup", p.primary, p)
-            .gap(10.0)
-            .child(card_header(
-                "Share usage across your computers",
-                "No cloud drive needed. Host the vault on your main computer, then paste its pairing code on the other one. Works over the same Wi-Fi, or over Tailscale when you're away from home.",
-                p,
-            ))
-            .child(el().h(4.0))
-            .child(section_label("THIS IS MY MAIN COMPUTER", p))
-            .child(
-                row()
-                    .w_full()
-                    .gap(10.0)
-                    .items_center()
-                    .flex_wrap()
-                    .child(sync_primary_button(
-                        "sync-host",
-                        "Host vault on this computer",
-                        |s: &mut App, _: &mut Tx| s.sync_host(),
-                        p,
-                    ))
-                    .child(
-                        text("Stays online while Widetok is open. You'll get a pairing code to paste on the other computer.")
-                            .font(st_caption())
-                            .color(p.text_muted)
-                            .grow(1.0)
-                            .min_w(180.0)
-                            .wrap(),
-                    ),
-            )
-            .child(el().h(2.0))
-            .child(hairline(p))
-            .child(el().h(2.0))
-            .child(section_label("JOIN A COMPUTER THAT IS HOSTING", p))
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .items_center()
-                    .child(code_input)
-                    .child(sync_ghost_button(
-                        "sync-direct-join",
-                        "Join host",
-                        p.primary_hi,
-                        |s: &mut App, _: &mut Tx| s.sync_join_direct(),
-                        p,
-                    )),
-            )
-            .child(
-                text("Paste the pairing code from the host computer. Sync runs automatically every few seconds while both Widetok apps are open.")
-                    .font(st_caption())
-                    .color(p.text_muted)
-                    .wrap(),
-            )
-            .child(sync_status_line(s, p))
-            .child(
-                row()
-                    .pt(4.0)
-                    .gap(4.0)
-                    .flex_wrap()
-                    .child(sync_ghost_button(
-                        "sync-mode-telegram",
-                        "Use Telegram instead",
-                        p.text_secondary,
-                        |s: &mut App, _: &mut Tx| {
-                            s.sync_mode = SyncMode::Telegram;
-                            s.sync_error = None;
-                        },
-                        p,
-                    ))
-                    .child(sync_ghost_button(
-                        "sync-mode-toggle",
-                        "Use a cloud folder instead",
-                        p.text_secondary,
-                        |s: &mut App, _: &mut Tx| {
-                            s.sync_mode = SyncMode::Folder;
-                            s.sync_error = None;
-                        },
-                        p,
-                    )),
-            ),
-    }
-}
-
-/// Break a long pairing code into display lines; parsers ignore whitespace.
-fn break_code(code: &str) -> String {
-    let mut out = String::with_capacity(code.len() + code.len() / 64 + 1);
-    for (i, ch) in code.chars().enumerate() {
-        if i > 0 && i % 64 == 0 {
-            out.push('\n');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
-    let report = s.report_current();
-    let local_name = report
-        .and_then(|r| r.facets.devices.iter().find(|d| d.is_local))
-        .map(|d| d.name.clone())
-        .unwrap_or_else(wt_store::hostname);
-    let code = sync::connect_code(cfg).unwrap_or_default();
-    let copy_code = code.clone();
-    let shown_code = break_code(&code);
-    let short_id: String = cfg.vault_id.chars().take(8).collect();
-    let direct = matches!(cfg.role, SyncRole::Host | SyncRole::Client);
-    let telegram = cfg.role == SyncRole::Telegram;
-    let (title, subtitle) = match cfg.role {
-        SyncRole::Host => (
-            "Hosting this vault",
-            "Keep Widetok open on this computer. Other computers join with the pairing code below over the same Wi-Fi or Tailscale.",
-        ),
-        SyncRole::Client => (
-            "Connected to host",
-            "Usage syncs automatically every few seconds while the host computer is on and Widetok is open there.",
-        ),
-        SyncRole::Folder => (
-            "Vault connected",
-            "Usage from every device on this vault is merged into this app after each sync.",
-        ),
-        SyncRole::Telegram => (
-            "Synced through Telegram",
-            "Encrypted frames live as documents in your private channel. Widetok checks it automatically every few seconds while this app is open.",
-        ),
-    };
-    let mut c = card("sync-connected", p.positive, p)
-        .gap(12.0)
-        .child(card_header(title, subtitle, p))
-        .child(
-            row()
-                .w_full()
-                .gap(28.0)
-                .flex_wrap()
-                .child(
-                    col().gap(3.0).child(section_label("THIS DEVICE", p)).child(
-                        text(local_name)
-                            .font(TextStyle::new(13.0, 600.0))
-                            .color(p.text)
-                            .single_line(),
-                    ),
-                )
-                .child(
-                    col().gap(3.0).child(section_label("VAULT ID", p)).child(
-                        text(short_id)
-                            .font(st_mono(12.0, 500.0))
-                            .color(p.text_secondary)
-                            .single_line(),
-                    ),
-                )
-                .child(
-                    col().gap(3.0).child(section_label("MODE", p)).child(
-                        text(match cfg.role {
-                            SyncRole::Host => "Direct · this computer hosts",
-                            SyncRole::Client => "Direct · joins a host",
-                            SyncRole::Folder => "Cloud folder",
-                            SyncRole::Telegram => "Telegram channel",
-                        })
-                        .font(TextStyle::new(13.0, 600.0))
-                        .color(p.text)
-                        .single_line(),
-                    ),
-                ),
-        )
-        .child(if direct {
-            col()
-                .w_full()
-                .gap(3.0)
-                .child(section_label("HOST ADDRESSES", p))
-                .child(
-                    text(cfg.hub_urls.join("\n"))
-                        .font(st_mono(12.0, 500.0))
-                        .color(p.text_secondary)
-                        .wrap()
-                        .selectable(true),
-                )
-        } else if telegram {
-            col()
-                .w_full()
-                .gap(3.0)
-                .child(section_label("TELEGRAM CHANNEL", p))
-                .child(
-                    text(cfg.telegram_chat.clone())
-                        .font(st_mono(12.0, 500.0))
-                        .color(p.text_secondary)
-                        .wrap()
-                        .selectable(true),
-                )
-        } else {
-            col()
-                .w_full()
-                .gap(3.0)
-                .child(section_label("VAULT FOLDER", p))
-                .child(
-                    text(cfg.folder.display().to_string())
-                        .font(st_mono(12.0, 500.0))
-                        .color(p.text_secondary)
-                        .wrap()
-                        .selectable(true),
-                )
-        })
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .flex_wrap()
-                .child(sync_primary_button(
-                    "sync-now",
-                    "Sync now",
-                    |s: &mut App, _: &mut Tx| s.sync_run(),
-                    p,
-                ))
-                .child(if cfg.role != SyncRole::Client {
-                    sync_ghost_button(
-                        "sync-toggle-code",
-                        if s.show_code {
-                            "Hide pairing code"
-                        } else {
-                            "Show pairing code"
-                        },
-                        p.primary_hi,
-                        |s: &mut App, _: &mut Tx| s.show_code = !s.show_code,
-                        p,
-                    )
-                } else {
-                    el()
-                })
-                .child(sync_ghost_button(
-                    "sync-leave",
-                    "Leave vault",
-                    p.negative,
-                    |s: &mut App, _: &mut Tx| s.sync_leave(),
-                    p,
-                )),
-        );
-    if s.show_code && !code.is_empty() && cfg.role != SyncRole::Client {
-        c = c.child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .padding(14.0)
-                .radius(12.0)
-                .fill(p.bg.alpha(0.7))
-                .border(1.0, p.border)
-                .child(section_label("PAIRING CODE", p))
-                .child(
-                    text(if direct {
-                        "On your other computer open Sync → Join a computer that is hosting and paste this code. Anyone with this code can read this vault, so keep it between your devices."
-                    } else if telegram {
-                        "On your other computer open Sync → Use Telegram instead → Join with code and paste this. It includes the bot and channel, so keep it between your devices."
-                    } else {
-                        "Paste this on your other computer under Sync → Join vault. Anyone with this code can read this vault, so keep it between your devices."
-                    })
-                        .font(st_caption())
-                        .color(p.text_muted)
-                        .wrap(),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(10.0)
-                        .items_center()
-                        .child(
-                            text(shown_code)
-                                .key("sync-code-value")
-                                .font(st_mono(11.5, 500.0))
-                                .color(p.text)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .wrap()
-                                .selectable(true),
-                        )
-                        .child(sync_ghost_button(
-                            "sync-copy-code",
-                            "Copy",
-                            p.primary_hi,
-                            move |_: &mut App, tx: &mut Tx| tx.copy(copy_code.clone()),
-                            p,
-                        )),
-                ),
-        );
-    }
-    c = c.child(sync_status_line(s, p));
-    if let Some(out) = &s.sync_last {
-        for err in out.errors.iter().take(4) {
-            c = c.child(
-                text(format!("· {}", tail(err, 200)))
-                    .font(st_caption())
-                    .color(p.negative)
-                    .wrap(),
-            );
-        }
-    }
-    c
-}
-
-fn sync_devices_card(report: Option<&Report>, p: &Pal) -> El {
-    let mut c = card("sync-devices", p.positive, p)
-        .gap(10.0)
-        .child(card_header(
-            "Devices on this vault",
-            "Token totals for the selected period. Updates on its own after each sync.",
-            p,
-        ));
-    let devices: &[DeviceInfo] = report.map(|r| r.facets.devices.as_slice()).unwrap_or(&[]);
-    if devices.len() <= 1 && !devices.iter().any(|d| !d.is_local) {
-        return c.child(empty_note(
-            "No other computer has synced yet. Install Widetok on your other computer, join this vault with the pairing code, and its usage shows up here within a few seconds.",
-            p,
-        ));
-    }
-    for (i, d) in devices.iter().enumerate() {
-        if i > 0 {
-            c = c.child(hairline(p));
-        }
-        let tint = if d.is_local {
-            p.primary
-        } else {
-            [p.positive, p.violet, p.cyan, p.warning][i % 4]
-        };
-        let usage = report.and_then(|r| r.devices.iter().find(|u| u.device_id == d.device_id));
-        let seen = if d.is_local {
-            "This computer".to_string()
-        } else {
-            format!("Last synced {}", fmt_when(d.last_seen_ms))
-        };
-        c = c.child(
-            row()
-                .w_full()
-                .py(4.0)
-                .gap(12.0)
-                .items_center()
-                .child(icon_tile(&ic::DEVICES, tint, 30.0))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(7.0)
-                                .child(
-                                    text(d.name.clone())
-                                        .font(st_name())
-                                        .color(p.text)
-                                        .single_line(),
-                                )
-                                .child(if d.is_local {
-                                    pill("THIS DEVICE", p.primary)
-                                } else {
-                                    pill(&d.platform, tint)
-                                }),
-                        )
-                        .child(
-                            text(seen)
-                                .font(TextStyle::new(10.5, 400.0))
-                                .color(p.text_muted)
-                                .single_line(),
-                        ),
-                )
-                .child(
-                    col()
-                        .items_end()
-                        .gap(2.0)
-                        .child(
-                            text(
-                                usage
-                                    .map(|u| fmt_tokens(u.tokens))
-                                    .unwrap_or_else(|| "—".to_string()),
-                            )
-                            .font(st_num())
-                            .color(p.text)
-                            .single_line(),
-                        )
-                        .child(
-                            text(usage.map(|u| fmt_usd(u.cost_micros)).unwrap_or_default())
-                                .font(st_mono(10.5, 500.0))
-                                .color(p.text_muted)
-                                .single_line(),
-                        ),
-                ),
-        );
-    }
-    c
-}
-
-fn sync_tab(s: &App, p: &Pal) -> El {
-    let report = s.report_current();
-    let device_count = report.map(|r| r.facets.devices.len()).unwrap_or(0);
-    let (stat, label) = if s.sync.is_some() {
-        (device_count.to_string(), "devices on this vault")
-    } else {
-        ("Off".to_string(), "sync not configured")
-    };
-    let mut page = col().key("tab-sync").w_full().gap(16.0).child(tab_hero(
-        "Sync",
-        "End-to-end encrypted usage across your computers",
-        &ic::SYNC,
-        p.primary,
-        &stat,
-        label,
-        p,
-    ));
-    match &s.sync {
-        None => page = page.child(sync_setup_card(s, p)),
-        Some(cfg) => {
-            page = page
-                .child(sync_connected_card(s, cfg, p))
-                .child(sync_devices_card(report, p));
-        }
-    }
-    page
 }
 
 // ---------------------------------------------------------------------------
@@ -4391,6 +3476,9 @@ fn placeholder(
 fn content_el(s: &App, p: &Pal, narrow: bool) -> El {
     let report = s.report_current();
     let body = match report {
+        _ if s.tab == Tab::Sync => sync_tab(s, p),
+        _ if s.tab == Tab::Allowances => allowance_ui::view(s, p),
+        Some(r) if s.tab == Tab::Sessions => sessions::view(r, s, p),
         None => match &s.error {
             Some(err) => placeholder(
                 s,
@@ -4472,17 +3560,32 @@ fn content_el(s: &App, p: &Pal, narrow: bool) -> El {
             ),
             Tab::Devices => devices_tab(r, s, p),
             Tab::Tools => tools_tab(r, p),
-            Tab::Sessions => sessions_tab(r, s, p),
+            Tab::Sessions => sessions::view(r, s, p),
+            Tab::Allowances => allowance_ui::view(s, p),
             Tab::Sync => sync_tab(s, p),
         },
     };
-    col()
+    let mut content = col()
         .key("content")
         .w_full()
         .padding(24.0)
         .pt(18.0)
-        .gap(16.0)
-        .child(body)
+        .gap(16.0);
+    if let Some(error) = s
+        .error
+        .as_ref()
+        .filter(|_| report.is_some())
+        .or_else(|| s.scan.as_ref().and_then(|info| info.error.as_ref()))
+    {
+        content = content.child(
+            text(tail(error, 180))
+                .key("report-error")
+                .font(st_caption())
+                .color(p.negative)
+                .wrap(),
+        );
+    }
+    content.child(body)
 }
 
 fn view(s: &App, cx: &mut Cx<App>) -> El {
@@ -4511,7 +3614,11 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             PI,
             [(0.0, p.bg_soft.alpha(0.95)), (0.26, p.bg), (1.0, p.bg)],
         )
-        .child(filter_bar_el(s, &p))
+        .child(if s.tab == Tab::Allowances {
+            el()
+        } else {
+            filter_bar_el(s, &p)
+        })
         .child(
             col()
                 .key("content-scroll")
@@ -4575,6 +3682,16 @@ fn scene_tools(s: &mut App) {
 
 fn scene_sessions(s: &mut App) {
     s.tab = Tab::Sessions;
+    if let Ok(store) = Store::open(&default_db_path()) {
+        s.session_results = store.sessions_page(&s.query(), "", 0).ok();
+    }
+}
+
+fn scene_allowances(s: &mut App) {
+    s.tab = Tab::Allowances;
+    if let Ok(store) = Store::open(&default_db_path()) {
+        s.allowances = store.allowances().unwrap_or_default();
+    }
 }
 
 fn scene_noir_overview(s: &mut App) {
@@ -4632,6 +3749,7 @@ fn scene_sync_on(s: &mut App) {
         imported_records: 318,
         devices: 1,
         errors: Vec::new(),
+        telegram: None,
     });
 }
 
@@ -4651,6 +3769,7 @@ fn main() {
             ("projects", scene_projects),
             ("tools", scene_tools),
             ("sessions", scene_sessions),
+            ("allowances", scene_allowances),
             ("noir-overview", scene_noir_overview),
             ("cost", scene_cost),
             ("collapsed", scene_collapsed),
@@ -4821,6 +3940,7 @@ mod tests {
                 },
             ],
             daily,
+            session_count: 1,
             sessions: vec![SessionRow {
                 agent: "opencode".to_string(),
                 session_id: "ses_1".to_string(),
@@ -4849,6 +3969,15 @@ mod tests {
             sidebar_open: true,
             report: Some(report),
             scan: None,
+            session_search: TextEdit::default(),
+            session_page: 0,
+            session_results: None,
+            session_detail: None,
+            allowances: Allowances::default(),
+            allowance_agent: "codex".into(),
+            allowance_day: TextEdit::new("1"),
+            allowance_cap: TextEdit::default(),
+            allowance_error: None,
             scanning: false,
             loading: false,
             error: None,
@@ -4859,6 +3988,7 @@ mod tests {
             sync: None,
             sync_busy: false,
             sync_last: None,
+            telegram_progress: None,
             sync_error: None,
             sync_folder: TextEdit::default(),
             sync_code_input: TextEdit::default(),
@@ -4969,6 +4099,7 @@ mod tests {
             ("nav-devices", Tab::Devices, "tab-devices"),
             ("nav-tools", Tab::Tools, "chart-tools"),
             ("nav-sessions", Tab::Sessions, "tab-sessions"),
+            ("nav-allowances", Tab::Allowances, "tab-allowances"),
             ("nav-sync", Tab::Sync, "tab-sync"),
             ("nav-overview", Tab::Overview, "stat-tokens"),
         ] {
@@ -4984,6 +4115,69 @@ mod tests {
         rt.frame(0.048);
         rt.click("sessions-all");
         assert_eq!(rt.state.tab, Tab::Sessions);
+    }
+
+    #[test]
+    fn session_search_discards_stale_results_and_opens_costs() {
+        let (mut app, jobs, msgs) = test_app(fixture(30, 7152));
+        app.select_tab(Tab::Sessions);
+        let query = app.query();
+        assert!(matches!(jobs.try_recv(), Ok(Job::Sessions { page: 0, .. })));
+        app.session_search = TextEdit::new("demo");
+        app.load_sessions(0);
+        msgs.send(Msg::Sessions {
+            query: query.clone(),
+            search: String::new(),
+            page: 0,
+            result: Ok(SessionPage::default()),
+        })
+        .unwrap();
+        app.drain();
+        assert!(app.session_results.is_none());
+        let rows = app.report.as_ref().unwrap().sessions.clone();
+        msgs.send(Msg::Sessions {
+            query,
+            search: "demo".into(),
+            page: 0,
+            result: Ok(SessionPage {
+                rows,
+                total: 15,
+                costs: vec![vec![]],
+            }),
+        })
+        .unwrap();
+        app.drain();
+        let mut rt = Runtime::new(app, view, (900.0, 680.0), env());
+        rt.frame(0.0);
+        rt.click("session-0");
+        rt.frame(0.016);
+        assert!(rt.presented("session-costs-0").is_some());
+        rt.click("sessions-next");
+        assert_eq!(rt.state.session_page, 1);
+    }
+
+    #[test]
+    fn allowance_form_validates_and_queues_a_plan() {
+        let (mut app, jobs, _) = test_app(fixture(30, 0));
+        app.tab = Tab::Allowances;
+        app.allowance_day = TextEdit::new("32");
+        app.save_plan(false);
+        assert!(app.allowance_error.is_some());
+        assert!(jobs.try_recv().is_err());
+        app.allowance_day = TextEdit::new("15");
+        app.allowance_cap = TextEdit::new("10,000");
+        app.save_plan(false);
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::SavePlan {
+                plan: Some(Plan {
+                    reset_day: 15,
+                    cap: Some(10_000),
+                    ..
+                }),
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -5021,7 +4215,12 @@ mod tests {
             _ => panic!("expected an incremental 30-day scan"),
         }
         rt.frame(0.016);
-        msgs.send(Msg::Scanned(ScanInfo { inserted: 3 })).unwrap();
+        msgs.send(Msg::Scanned(ScanInfo {
+            inserted: 3,
+            completed_ms: Some(wt_store::now_ms()),
+            error: None,
+        }))
+        .unwrap();
         assert!(rt.state.drain());
         assert!(!rt.state.scanning);
         assert_eq!(rt.state.scan.as_ref().unwrap().inserted, 3);
@@ -5035,6 +4234,9 @@ mod tests {
         let mut rt = Runtime::new(app, view, (1280.0, 860.0), env());
         rt.frame(0.0);
         assert!(rt.presented("state-empty").is_some());
+        rt.click("nav-sync");
+        rt.frame(0.016);
+        assert!(rt.presented("sync-setup").is_some());
 
         let (mut app, _jobs, _msgs) = test_app(fixture(30, 7152));
         app.metric = Metric::Cost;
