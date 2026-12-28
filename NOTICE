@@ -1,0 +1,19 @@
+Widetok
+Copyright (c) 2026 Widetok contributors
+
+Widetok ports or adapts parser and usage-attribution logic from these MIT-licensed projects:
+
+tokscale
+  https://github.com/junhoyeo/tokscale
+  Copyright (c) 2025 Junho Yeo
+  Licensed under the MIT License.
+
+codeburn
+  https://github.com/getagentseal/codeburn
+  Copyright (c) 2026 AgentSeal
+  Licensed under the MIT License.
+
+Rune UI framework (git dependency)
+  https://github.com/anomalyco/rune
+  Copyright (c) Anomaly
+  Licensed under the MIT License.

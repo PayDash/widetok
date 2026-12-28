@@ -1,0 +1,17 @@
+[package]
+name = "wt-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "widetok-app"
+path = "src/main.rs"
+
+[dependencies]
+rune = { workspace = true }
+rune-kit-core = { workspace = true }
+wt-core = { path = "../wt-core" }
+wt-store = { path = "../wt-store" }
+chrono = { workspace = true }
