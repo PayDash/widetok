@@ -3526,36 +3526,51 @@ fn sync_status_line(s: &App, p: &Pal) -> El {
     line
 }
 
+/// Single-line field with natural line height and breathing room around the caret.
+fn sync_field(
+    key: &'static str,
+    label: &str,
+    placeholder: &str,
+    edit: &TextEdit,
+    p: &Pal,
+    set: fn(&mut App) -> &mut TextEdit,
+) -> El {
+    let text_style = TextStyle::new(13.5, 400.0);
+    text_input(edit, text_style)
+        .key(key)
+        .label(label.to_string())
+        .single_line()
+        .placeholder(placeholder.to_string(), p.text_muted.alpha(0.85))
+        .placeholder_font(TextStyle::new(12.5, 400.0))
+        .color(p.text)
+        .caret(p.primary_hi, p.primary.alpha(0.3))
+        .grow(1.0)
+        .min_w(0.0)
+        .px(14.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(p.bg.alpha(0.72))
+        .border(1.0, p.border)
+        .on_edit(set)
+}
+
 fn sync_setup_card(s: &App, p: &Pal) -> El {
-    let folder_input = text_input(&s.sync_folder, TextStyle::new(13.0, 400.0))
-        .key("sync-folder")
-        .label("Vault folder path")
-        .placeholder("Path to a folder your cloud drive syncs", p.text_muted)
-        .color(p.text)
-        .grow(1.0)
-        .min_w(0.0)
-        .h(40.0)
-        .px(12.0)
-        .radius(10.0)
-        .fill(p.bg.alpha(0.7))
-        .border(1.0, p.border)
-        .on_edit(|s: &mut App| &mut s.sync_folder);
-    let code_input = text_input(&s.sync_code_input, TextStyle::new(13.0, 400.0))
-        .key("sync-code")
-        .label("Pairing code")
-        .placeholder(
-            "Paste the pairing code from the other computer",
-            p.text_muted,
-        )
-        .color(p.text)
-        .grow(1.0)
-        .min_w(0.0)
-        .h(40.0)
-        .px(12.0)
-        .radius(10.0)
-        .fill(p.bg.alpha(0.7))
-        .border(1.0, p.border)
-        .on_edit(|s: &mut App| &mut s.sync_code_input);
+    let folder_input = sync_field(
+        "sync-folder",
+        "Vault folder path",
+        "Path to a folder your cloud drive syncs",
+        &s.sync_folder,
+        p,
+        |s: &mut App| &mut s.sync_folder,
+    );
+    let code_input = sync_field(
+        "sync-code",
+        "Pairing code",
+        "Paste the pairing code from the other computer",
+        &s.sync_code_input,
+        p,
+        |s: &mut App| &mut s.sync_code_input,
+    );
 
     card("sync-setup", p.primary, p)
         .gap(10.0)
