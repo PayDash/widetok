@@ -1,10 +1,12 @@
-//! `widetok` CLI: scan local agent logs, query the local store, manage pricing.
+//! `widetok` CLI: scan local agent logs, query the local store, manage pricing
+//! and encrypted multi-device sync.
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use clap::{Args, Parser, Subcommand};
+use std::path::{Path, PathBuf};
 use wt_core::Pricing;
-use wt_store::report::{Report, Row};
+use wt_store::report::{Query, Report, Row};
+use wt_store::sync::{self, SyncConfig, SyncOutcome};
 use wt_store::{Store, default_db_path, pricing_cache_path};
 
 const LITELLM_URL: &str =
@@ -17,9 +19,19 @@ struct Cli {
     cmd: Option<Cmd>,
 }
 
+#[derive(Args, Clone, Default)]
+struct Filters {
+    /// Only usage from this agent (e.g. codex, opencode, omp)
+    #[arg(long)]
+    agent: Option<String>,
+    /// Only usage from this device (name or id; `widetok sync status` lists them)
+    #[arg(long)]
+    device: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
-    /// Scan agent logs into the local database (incremental)
+    /// Scan agent logs into the local database (incremental), then sync if connected
     Scan {
         #[arg(long)]
         full: bool,
@@ -30,6 +42,8 @@ enum Cmd {
         days: u32,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        filters: Filters,
     },
     /// Tokens and cost per day
     Daily {
@@ -37,6 +51,8 @@ enum Cmd {
         days: u32,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        filters: Filters,
     },
     /// Spend by agent
     Agents {
@@ -44,6 +60,8 @@ enum Cmd {
         days: u32,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        filters: Filters,
     },
     /// Spend by model
     Models {
@@ -51,6 +69,8 @@ enum Cmd {
         days: u32,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        filters: Filters,
     },
     /// Spend by project
     Projects {
@@ -58,6 +78,17 @@ enum Cmd {
         days: u32,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        filters: Filters,
+    },
+    /// Spend by device (this computer and synced devices)
+    Devices {
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        filters: Filters,
     },
     /// Spend attributed to tools, MCP servers, skills and shell commands
     Tools {
@@ -65,6 +96,8 @@ enum Cmd {
         days: u32,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        filters: Filters,
     },
     /// Recent sessions
     Sessions {
@@ -72,6 +105,8 @@ enum Cmd {
         days: u32,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        filters: Filters,
     },
     /// Export the report as JSON
     Export {
@@ -79,6 +114,13 @@ enum Cmd {
         days: u32,
         #[arg(long)]
         out: Option<PathBuf>,
+        #[command(flatten)]
+        filters: Filters,
+    },
+    /// Encrypted multi-device sync through a shared cloud folder
+    Sync {
+        #[command(subcommand)]
+        cmd: SyncCmd,
     },
     /// Pricing cache management
     Pricing {
@@ -87,6 +129,28 @@ enum Cmd {
     },
     /// Where data lives
     Paths,
+}
+
+#[derive(Subcommand)]
+enum SyncCmd {
+    /// Create a vault in a shared cloud folder and print its pairing code
+    Init {
+        #[arg(long)]
+        folder: PathBuf,
+    },
+    /// Join a vault using the folder path and the pairing code from another device
+    Join {
+        #[arg(long)]
+        folder: PathBuf,
+        #[arg(long)]
+        code: String,
+    },
+    /// Exchange encrypted usage shards with the vault now
+    Run,
+    /// Show the vault and known devices
+    Status,
+    /// Disconnect this device (remote shards in the folder are left untouched)
+    Leave,
 }
 
 #[derive(Subcommand)]
@@ -104,6 +168,7 @@ fn main() -> Result<()> {
     match cli.cmd.unwrap_or(Cmd::Overview {
         days: 30,
         json: false,
+        filters: Filters::default(),
     }) {
         Cmd::Scan { full } => {
             let mut store = Store::open(&db).msg()?;
@@ -121,17 +186,32 @@ fn main() -> Result<()> {
                 eprintln!("  error: {e}");
             }
             println!("db: {}", db.display());
+            match sync::load_config() {
+                Some(cfg) => match sync::sync_store(&mut store, &cfg) {
+                    Ok(out) => print_sync(&cfg, &out, None),
+                    Err(e) => eprintln!("sync error: {e}"),
+                },
+                None => println!("sync: not connected"),
+            }
         }
-        Cmd::Overview { days, json } => {
-            let report = open(&db)?.report(days).msg()?;
+        Cmd::Overview {
+            days,
+            json,
+            filters,
+        } => {
+            let report = filtered_report(&db, days, &filters)?;
             if json {
                 print_json(&report)?;
             } else {
                 print_overview(&report);
             }
         }
-        Cmd::Daily { days, json } => {
-            let report = open(&db)?.report(days).msg()?;
+        Cmd::Daily {
+            days,
+            json,
+            filters,
+        } => {
+            let report = filtered_report(&db, days, &filters)?;
             if json {
                 print_json(&report.daily)?;
             } else {
@@ -151,17 +231,71 @@ fn main() -> Result<()> {
                 print_table(&["day", "tokens", "cost", "calls"], rows, &[1, 2, 3]);
             }
         }
-        Cmd::Agents { days, json } => {
-            print_rows(open(&db)?.report(days).msg()?.agents, json, "agent")?;
+        Cmd::Agents {
+            days,
+            json,
+            filters,
+        } => {
+            print_rows(filtered_report(&db, days, &filters)?.agents, json, "agent")?;
         }
-        Cmd::Models { days, json } => {
-            print_rows(open(&db)?.report(days).msg()?.models, json, "model")?;
+        Cmd::Models {
+            days,
+            json,
+            filters,
+        } => {
+            print_rows(filtered_report(&db, days, &filters)?.models, json, "model")?;
         }
-        Cmd::Projects { days, json } => {
-            print_rows(open(&db)?.report(days).msg()?.projects, json, "project")?;
+        Cmd::Projects {
+            days,
+            json,
+            filters,
+        } => {
+            print_rows(
+                filtered_report(&db, days, &filters)?.projects,
+                json,
+                "project",
+            )?;
         }
-        Cmd::Tools { days, json } => {
-            let report = open(&db)?.report(days).msg()?;
+        Cmd::Devices {
+            days,
+            json,
+            filters,
+        } => {
+            let report = filtered_report(&db, days, &filters)?;
+            if json {
+                print_json(&report.devices)?;
+            } else {
+                let rows: Vec<Vec<String>> = report
+                    .devices
+                    .iter()
+                    .map(|d| {
+                        vec![
+                            if d.is_local {
+                                format!("{} (this device)", d.name)
+                            } else {
+                                d.name.clone()
+                            },
+                            d.platform.clone(),
+                            fmt_tokens(d.tokens),
+                            format!("{:.1}%", d.share * 100.0),
+                            fmt_usd(d.cost_micros),
+                            d.calls.to_string(),
+                        ]
+                    })
+                    .collect();
+                print_table(
+                    &["device", "platform", "tokens", "share", "cost", "calls"],
+                    rows,
+                    &[2, 3, 4, 5],
+                );
+            }
+        }
+        Cmd::Tools {
+            days,
+            json,
+            filters,
+        } => {
+            let report = filtered_report(&db, days, &filters)?;
             if json {
                 print_json(&report.tools)?;
             } else {
@@ -190,8 +324,12 @@ fn main() -> Result<()> {
                 println!("\nturn cost = full cost of every turn that used the tool (rows overlap)");
             }
         }
-        Cmd::Sessions { days, json } => {
-            let report = open(&db)?.report(days).msg()?;
+        Cmd::Sessions {
+            days,
+            json,
+            filters,
+        } => {
+            let report = filtered_report(&db, days, &filters)?;
             if json {
                 print_json(&report.sessions)?;
             } else {
@@ -201,6 +339,7 @@ fn main() -> Result<()> {
                     .map(|s| {
                         vec![
                             s.agent.clone(),
+                            truncate(&s.device, 14),
                             truncate(&s.project, 22),
                             truncate(&s.model, 28),
                             fmt_tokens(s.tokens),
@@ -210,14 +349,16 @@ fn main() -> Result<()> {
                     })
                     .collect();
                 print_table(
-                    &["agent", "project", "model", "tokens", "cost", "calls"],
+                    &[
+                        "agent", "device", "project", "model", "tokens", "cost", "calls",
+                    ],
                     rows,
-                    &[3, 4, 5],
+                    &[4, 5, 6],
                 );
             }
         }
-        Cmd::Export { days, out } => {
-            let report = open(&db)?.report(days).msg()?;
+        Cmd::Export { days, out, filters } => {
+            let report = filtered_report(&db, days, &filters)?;
             let text = serde_json::to_string_pretty(&report)?;
             match out {
                 Some(p) => {
@@ -227,6 +368,73 @@ fn main() -> Result<()> {
                 None => println!("{text}"),
             }
         }
+        Cmd::Sync { cmd } => match cmd {
+            SyncCmd::Init { folder } => {
+                let (cfg, code) = sync::create_vault(&folder).map_err(anyhow::Error::msg)?;
+                sync::save_config(&cfg).map_err(anyhow::Error::msg)?;
+                let mut store = Store::open(&db).msg()?;
+                store.reset_sync().msg()?;
+                let out =
+                    sync::sync_store(&mut store, &cfg).map_err(|e| anyhow::anyhow!("sync: {e}"))?;
+                print_sync(&cfg, &out, Some(&code));
+            }
+            SyncCmd::Join { folder, code } => {
+                let cfg = sync::join_vault(&folder, &code).map_err(anyhow::Error::msg)?;
+                sync::save_config(&cfg).map_err(anyhow::Error::msg)?;
+                let mut store = Store::open(&db).msg()?;
+                store.reset_sync().msg()?;
+                let out =
+                    sync::sync_store(&mut store, &cfg).map_err(|e| anyhow::anyhow!("sync: {e}"))?;
+                print_sync(&cfg, &out, None);
+            }
+            SyncCmd::Run => {
+                let cfg = require_sync_config()?;
+                let mut store = Store::open(&db).msg()?;
+                let out =
+                    sync::sync_store(&mut store, &cfg).map_err(|e| anyhow::anyhow!("sync: {e}"))?;
+                print_sync(&cfg, &out, None);
+            }
+            SyncCmd::Status => {
+                let Some(cfg) = sync::load_config() else {
+                    println!("sync: not connected");
+                    return Ok(());
+                };
+                println!("vault:  {}", cfg.folder.display());
+                println!("vault id: {}", cfg.vault_id);
+                if let Ok(store) = Store::open(&db) {
+                    let devices = sync::known_devices(&store);
+                    let rows: Vec<Vec<String>> = devices
+                        .iter()
+                        .map(|d| {
+                            vec![
+                                d.name.clone(),
+                                d.platform.clone(),
+                                if d.is_local {
+                                    "yes".to_string()
+                                } else {
+                                    String::new()
+                                },
+                                fmt_when(d.last_seen_ms),
+                            ]
+                        })
+                        .collect();
+                    println!("\nDevices");
+                    print_table(
+                        &["device", "platform", "this device", "last seen"],
+                        rows,
+                        &[],
+                    );
+                }
+            }
+            SyncCmd::Leave => {
+                sync::clear_config().map_err(anyhow::Error::msg)?;
+                let mut store = Store::open(&db).msg()?;
+                store.reset_sync().msg()?;
+                println!(
+                    "disconnected. Encrypted shards in the shared folder were left untouched."
+                );
+            }
+        },
         Cmd::Pricing { cmd } => match cmd {
             PricingCmd::Update => {
                 let raw = ureq::get(LITELLM_URL)
@@ -281,6 +489,62 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn filtered_report(db: &Path, days: u32, f: &Filters) -> Result<Report> {
+    let store = Store::open(db).msg()?;
+    let device = match f.device.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(needle) => Some(
+            store
+                .resolve_device(needle)
+                .ok_or_else(|| anyhow::anyhow!("unknown device: {needle}"))?,
+        ),
+        None => None,
+    };
+    let agent = f
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let query = Query {
+        days,
+        device,
+        agent,
+    };
+    store.report_query(&query).msg()
+}
+
+fn require_sync_config() -> Result<SyncConfig> {
+    sync::load_config().ok_or_else(|| {
+        anyhow::anyhow!(
+            "this device is not connected to a vault; run `widetok sync init --folder <dir>` or `widetok sync join --folder <dir> --code <code>`"
+        )
+    })
+}
+
+fn print_sync(cfg: &SyncConfig, out: &SyncOutcome, code: Option<&str>) {
+    println!("vault:   {}", cfg.folder.display());
+    println!("vault id: {}", &cfg.vault_id[..cfg.vault_id.len().min(8)]);
+    if let Some(c) = code {
+        println!(
+            "\npairing code (paste this on your other computer in Sync -> Join vault):\n  {c}\n"
+        );
+    }
+    println!("sync:    {}", out.one_line());
+    for e in &out.errors {
+        eprintln!("  error: {e}");
+    }
+}
+
+fn fmt_when(ts_ms: i64) -> String {
+    match chrono::DateTime::from_timestamp_millis(ts_ms) {
+        Some(dt) => dt
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
+        None => "unknown".to_string(),
+    }
+}
+
 trait Msg<T> {
     fn msg(self) -> Result<T>;
 }
@@ -292,10 +556,6 @@ impl<T> Msg<T> for Result<T, String> {
 
 fn load_pricing() -> Pricing {
     Pricing::load_cache(&pricing_cache_path()).unwrap_or_else(Pricing::bundled)
-}
-
-fn open(db: &std::path::Path) -> Result<Store> {
-    Store::open(db).msg()
 }
 
 fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
@@ -330,7 +590,25 @@ fn print_rows(rows: Vec<Row>, json: bool, label: &str) -> Result<()> {
 
 fn print_overview(r: &Report) {
     let t = &r.totals;
-    println!("Widetok  {} .. {}  ({} days)", r.from_day, r.to_day, r.days);
+    println!(
+        "Widetok  {} .. {}  ({} days{})",
+        r.from_day,
+        r.to_day,
+        r.days,
+        match (&r.filter.device, &r.filter.agent) {
+            (None, None) => String::new(),
+            (d, a) => {
+                let mut parts = Vec::new();
+                if let Some(d) = d {
+                    parts.push(format!("device {d}"));
+                }
+                if let Some(a) = a {
+                    parts.push(format!("agent {a}"));
+                }
+                format!(", {}", parts.join(", "))
+            }
+        }
+    );
     println!(
         "tokens {}   cost {}   calls {}   active days {}{}",
         fmt_tokens(t.tokens),
@@ -352,6 +630,30 @@ fn print_overview(r: &Report) {
         fmt_tokens(t.reasoning)
     );
 
+    println!("\nBy device");
+    let device_rows: Vec<Vec<String>> = r
+        .devices
+        .iter()
+        .map(|d| {
+            vec![
+                if d.is_local {
+                    format!("{} (this device)", d.name)
+                } else {
+                    d.name.clone()
+                },
+                d.platform.clone(),
+                fmt_tokens(d.tokens),
+                format!("{:.1}%", d.share * 100.0),
+                fmt_usd(d.cost_micros),
+                d.calls.to_string(),
+            ]
+        })
+        .collect();
+    print_table(
+        &["device", "platform", "tokens", "share", "cost", "calls"],
+        device_rows,
+        &[2, 3, 4, 5],
+    );
     println!("\nBy agent");
     print_table(
         &["agent", "tokens", "share", "cost", "calls"],
@@ -397,6 +699,7 @@ fn print_overview(r: &Report) {
             .map(|s| {
                 vec![
                     s.agent.clone(),
+                    truncate(&s.device, 14),
                     truncate(&s.project, 22),
                     truncate(&s.model, 28),
                     fmt_tokens(s.tokens),
@@ -405,9 +708,9 @@ fn print_overview(r: &Report) {
             })
             .collect();
         print_table(
-            &["agent", "project", "model", "tokens", "cost"],
+            &["agent", "device", "project", "model", "tokens", "cost"],
             rows,
-            &[3, 4],
+            &[4, 5],
         );
     }
 }

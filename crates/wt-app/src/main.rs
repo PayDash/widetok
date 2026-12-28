@@ -15,18 +15,20 @@ use icons as ic;
 use marks::Marks;
 use rune::{
     Align, AppSpec, Color, Cursor, Cx, El, Gradient, Icon, Image, LoopSpec, ScrollSpec, Shadow,
-    SurfaceFit, TextStyle, Tx, Waker, col, el, icon as svg_icon, row, text,
+    SurfaceFit, TextEdit, TextStyle, Tx, Waker, col, el, icon as svg_icon, row, text, text_input,
 };
+use std::collections::HashSet;
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use theme::{Pal, ThemeId};
 use wt_core::Pricing;
-use wt_store::report::{DayPoint, Report, Row, ToolRow};
+use wt_store::report::{DayPoint, DeviceInfo, Query, Report, Row, ToolRow};
+use wt_store::sync::{self, SyncConfig, SyncOutcome};
 use wt_store::{Store, default_db_path, pricing_cache_path};
 
-const PERIODS: [u32; 3] = [7, 30, 90];
+const PERIODS: [u32; 4] = [7, 30, 90, 365];
 const SIDEBAR_W: f32 = 232.0;
 const RAIL_W: f32 = 68.0;
 /// Height of the app-drawn titlebar; matches the `Titlebar` handed to Rune.
@@ -55,18 +57,22 @@ enum Tab {
     Agents,
     Models,
     Projects,
+    Devices,
     Tools,
     Sessions,
+    Sync,
 }
 
 impl Tab {
-    const ALL: [Tab; 6] = [
+    const ALL: [Tab; 8] = [
         Tab::Overview,
         Tab::Agents,
         Tab::Models,
         Tab::Projects,
+        Tab::Devices,
         Tab::Tools,
         Tab::Sessions,
+        Tab::Sync,
     ];
 
     fn key(self) -> &'static str {
@@ -75,8 +81,10 @@ impl Tab {
             Tab::Agents => "agents",
             Tab::Models => "models",
             Tab::Projects => "projects",
+            Tab::Devices => "devices",
             Tab::Tools => "tools",
             Tab::Sessions => "sessions",
+            Tab::Sync => "sync",
         }
     }
 
@@ -86,8 +94,10 @@ impl Tab {
             Tab::Agents => "Agents",
             Tab::Models => "Models",
             Tab::Projects => "Projects",
+            Tab::Devices => "Devices",
             Tab::Tools => "Tools",
             Tab::Sessions => "Sessions",
+            Tab::Sync => "Sync",
         }
     }
 
@@ -97,8 +107,10 @@ impl Tab {
             Tab::Agents => &ic::AGENTS,
             Tab::Models => &ic::MODELS,
             Tab::Projects => &ic::PROJECTS,
+            Tab::Devices => &ic::DEVICES,
             Tab::Tools => &ic::TOOLS,
             Tab::Sessions => &ic::SESSIONS,
+            Tab::Sync => &ic::SYNC,
         }
     }
 }
@@ -126,13 +138,28 @@ impl Metric {
 }
 
 enum Job {
-    Load { days: u32 },
-    Scan { days: u32, full: bool },
+    Load { query: Query },
+    Scan { query: Query, full: bool },
+    Sync { action: SyncAction, query: Query },
+}
+
+enum SyncAction {
+    Create { folder: String },
+    Join { folder: String, code: String },
+    Run,
+    Leave,
+}
+
+struct SyncUpdate {
+    config: Option<SyncConfig>,
+    outcome: Option<SyncOutcome>,
+    error: Option<String>,
 }
 
 enum Msg {
     Loaded(Box<Report>),
     Scanned(ScanInfo),
+    Synced(Box<SyncUpdate>),
     Failed(String),
 }
 
@@ -147,6 +174,8 @@ struct App {
     tab: Tab,
     period: u32,
     metric: Metric,
+    filter_device: Option<String>,
+    filter_agent: Option<String>,
     theme: ThemeId,
     saved_theme: ThemeId,
     sidebar_open: bool,
@@ -159,18 +188,62 @@ struct App {
     inbox: Receiver<Msg>,
     waker_slot: WakeSlot,
     marks: Marks,
+    sync: Option<SyncConfig>,
+    sync_busy: bool,
+    sync_last: Option<SyncOutcome>,
+    sync_error: Option<String>,
+    sync_folder: TextEdit,
+    sync_code_input: TextEdit,
+    show_code: bool,
 }
 
 impl App {
+    fn query(&self) -> Query {
+        Query {
+            days: self.period,
+            device: self.filter_device.clone(),
+            agent: self.filter_agent.clone(),
+        }
+    }
+
+    fn report_current(&self) -> Option<&Report> {
+        let query = self.query();
+        self.report.as_ref().filter(|r| r.matches(&query))
+    }
+
+    fn reload(&mut self) {
+        self.loading = true;
+        if self
+            .jobs
+            .send(Job::Load {
+                query: self.query(),
+            })
+            .is_err()
+        {
+            self.loading = false;
+            self.error = Some("Background worker is not running.".to_string());
+        }
+    }
+
     fn set_period(&mut self, days: u32) {
         if self.period == days {
             return;
         }
         self.period = days;
-        self.loading = true;
-        if self.jobs.send(Job::Load { days }).is_err() {
-            self.loading = false;
-            self.error = Some("Background worker is not running.".to_string());
+        self.reload();
+    }
+
+    fn set_filter_device(&mut self, device: Option<String>) {
+        if self.filter_device != device {
+            self.filter_device = device;
+            self.reload();
+        }
+    }
+
+    fn set_filter_agent(&mut self, agent: Option<String>) {
+        if self.filter_agent != agent {
+            self.filter_agent = agent;
+            self.reload();
         }
     }
 
@@ -179,7 +252,7 @@ impl App {
             return;
         }
         match self.jobs.send(Job::Scan {
-            days: self.period,
+            query: self.query(),
             full,
         }) {
             Ok(()) => {
@@ -188,6 +261,65 @@ impl App {
             }
             Err(_) => self.error = Some("Background worker is not running.".to_string()),
         }
+    }
+
+    fn send_sync(&mut self, action: SyncAction) {
+        self.sync_busy = true;
+        self.sync_error = None;
+        if self
+            .jobs
+            .send(Job::Sync {
+                action,
+                query: self.query(),
+            })
+            .is_err()
+        {
+            self.sync_busy = false;
+            self.sync_error = Some("Background worker is not running.".to_string());
+        }
+    }
+
+    fn sync_create(&mut self) {
+        if self.sync_busy {
+            return;
+        }
+        let folder = self.sync_folder.text.trim().to_string();
+        if folder.is_empty() {
+            self.sync_error = Some("Enter the vault folder path first.".to_string());
+            return;
+        }
+        self.send_sync(SyncAction::Create { folder });
+    }
+
+    fn sync_join(&mut self) {
+        if self.sync_busy {
+            return;
+        }
+        let folder = self.sync_folder.text.trim().to_string();
+        let code = self.sync_code_input.text.trim().to_string();
+        if folder.is_empty() {
+            self.sync_error = Some("Enter the vault folder path first.".to_string());
+            return;
+        }
+        if code.is_empty() {
+            self.sync_error = Some("Paste the pairing code from your other computer.".to_string());
+            return;
+        }
+        self.send_sync(SyncAction::Join { folder, code });
+    }
+
+    fn sync_run(&mut self) {
+        if self.sync.is_none() || self.sync_busy {
+            return;
+        }
+        self.send_sync(SyncAction::Run);
+    }
+
+    fn sync_leave(&mut self) {
+        if self.sync_busy {
+            return;
+        }
+        self.send_sync(SyncAction::Leave);
     }
 
     fn toggle_theme(&mut self) {
@@ -206,7 +338,7 @@ impl App {
                     changed = true;
                     match msg {
                         Msg::Loaded(rep) => {
-                            if rep.days == self.period {
+                            if rep.matches(&self.query()) {
                                 self.report = Some(*rep);
                                 self.loading = false;
                                 self.error = None;
@@ -215,6 +347,25 @@ impl App {
                         Msg::Scanned(info) => {
                             self.scanning = false;
                             self.scan = Some(info);
+                        }
+                        Msg::Synced(update) => {
+                            let had = self.sync.is_some();
+                            self.sync_busy = false;
+                            self.sync = update.config;
+                            self.sync_last = update.outcome;
+                            self.sync_error = update.error;
+                            if !had && self.sync.is_some() {
+                                self.show_code = true;
+                                self.sync_code_input = TextEdit::default();
+                                self.sync_folder = TextEdit::default();
+                            }
+                            if had && self.sync.is_none() {
+                                self.show_code = false;
+                                self.sync_last = None;
+                                if self.filter_device.take().is_some() {
+                                    self.reload();
+                                }
+                            }
                         }
                         Msg::Failed(e) => {
                             self.scanning = false;
@@ -283,6 +434,8 @@ fn init() -> App {
         tab: Tab::Overview,
         period: 30,
         metric: Metric::Tokens,
+        filter_device: None,
+        filter_agent: None,
         theme,
         saved_theme: theme,
         sidebar_open: true,
@@ -296,6 +449,13 @@ fn init() -> App {
         inbox: msg_rx,
         waker_slot,
         marks: Marks::load(noop_waker()),
+        sync: sync::load_config(),
+        sync_busy: false,
+        sync_last: None,
+        sync_error: None,
+        sync_folder: TextEdit::default(),
+        sync_code_input: TextEdit::default(),
+        show_code: false,
     }
 }
 
@@ -349,33 +509,113 @@ fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
     let db = default_db_path();
     let mut store: Option<Store> = None;
     let mut pricing: Option<Pricing> = None;
+    let mut config: Option<SyncConfig> = sync::load_config();
     while let Ok(job) = jobs.recv() {
         match job {
-            Job::Load { days } => {
-                let res = ensure_store(&mut store, &db).and_then(|s| s.report(days));
+            Job::Load { query } => {
+                let res = ensure_store(&mut store, &db).and_then(|s| s.report_query(&query));
                 match res {
                     Ok(report) => deliver(&out, &slot, Msg::Loaded(Box::new(report))),
                     Err(e) => deliver(&out, &slot, Msg::Failed(format!("load report: {e}"))),
                 }
             }
-            Job::Scan { days, full } => {
+            Job::Scan { query, full } => {
                 let price = pricing.get_or_insert_with(|| {
                     Pricing::load_cache(&pricing_cache_path()).unwrap_or_else(Pricing::bundled)
                 });
                 let res = ensure_store(&mut store, &db).and_then(|s| {
                     let stats = s.scan(price, full);
-                    let report = s.report(days)?;
-                    Ok((stats, report))
+                    let synced = config
+                        .clone()
+                        .map(|cfg| (cfg.clone(), sync::sync_store(s, &cfg)));
+                    let report = s.report_query(&query)?;
+                    Ok((stats, synced, report))
                 });
                 match res {
-                    Ok((stats, report)) => {
-                        let info = ScanInfo {
-                            inserted: stats.inserted,
-                        };
-                        deliver(&out, &slot, Msg::Scanned(info));
+                    Ok((stats, synced, report)) => {
+                        deliver(
+                            &out,
+                            &slot,
+                            Msg::Scanned(ScanInfo {
+                                inserted: stats.inserted,
+                            }),
+                        );
+                        if let Some((cfg, outcome)) = synced {
+                            let update = match outcome {
+                                Ok(outcome) => SyncUpdate {
+                                    config: Some(cfg),
+                                    outcome: Some(outcome),
+                                    error: None,
+                                },
+                                Err(e) => SyncUpdate {
+                                    config: Some(cfg),
+                                    outcome: None,
+                                    error: Some(format!("sync: {e}")),
+                                },
+                            };
+                            deliver(&out, &slot, Msg::Synced(Box::new(update)));
+                        }
                         deliver(&out, &slot, Msg::Loaded(Box::new(report)));
                     }
                     Err(e) => deliver(&out, &slot, Msg::Failed(format!("scan: {e}"))),
+                }
+            }
+            Job::Sync { action, query } => {
+                let mut update = SyncUpdate {
+                    config: config.clone(),
+                    outcome: None,
+                    error: None,
+                };
+                let mut reload = false;
+                let res = ensure_store(&mut store, &db).and_then(|s| {
+                    match action {
+                        SyncAction::Create { folder } => {
+                            let (cfg, _) = sync::create_vault(Path::new(&folder))?;
+                            sync::save_config(&cfg)?;
+                            s.reset_sync()?;
+                            config = Some(cfg.clone());
+                            update.config = Some(cfg.clone());
+                            update.outcome = Some(sync::sync_store(s, &cfg)?);
+                            reload = true;
+                        }
+                        SyncAction::Join { folder, code } => {
+                            let cfg = sync::join_vault(Path::new(&folder), &code)?;
+                            sync::save_config(&cfg)?;
+                            s.reset_sync()?;
+                            config = Some(cfg.clone());
+                            update.config = Some(cfg.clone());
+                            update.outcome = Some(sync::sync_store(s, &cfg)?);
+                            reload = true;
+                        }
+                        SyncAction::Run => {
+                            let cfg = config
+                                .clone()
+                                .ok_or_else(|| "Not connected to a vault.".to_string())?;
+                            update.outcome = Some(sync::sync_store(s, &cfg)?);
+                            reload = true;
+                        }
+                        SyncAction::Leave => {
+                            sync::clear_config()?;
+                            s.reset_sync()?;
+                            config = None;
+                            update.config = None;
+                            update.outcome = None;
+                            reload = true;
+                        }
+                    }
+                    Ok(())
+                });
+                if let Err(e) = res {
+                    update.config = config.clone();
+                    update.error = Some(e);
+                }
+                deliver(&out, &slot, Msg::Synced(Box::new(update)));
+                if reload {
+                    let res = ensure_store(&mut store, &db).and_then(|s| s.report_query(&query));
+                    match res {
+                        Ok(report) => deliver(&out, &slot, Msg::Loaded(Box::new(report))),
+                        Err(e) => deliver(&out, &slot, Msg::Failed(format!("load report: {e}"))),
+                    }
                 }
             }
         }
@@ -1150,6 +1390,22 @@ fn sidebar_toggle(open: bool, p: &Pal) -> El {
         .child(svg_icon(&ic::PANEL, 18.0).color(if open { p.text_secondary } else { p.primary_hi }))
 }
 
+fn period_label(days: u32) -> String {
+    if days >= 365 {
+        "1y".to_string()
+    } else {
+        format!("{days}d")
+    }
+}
+
+fn period_name(days: u32) -> String {
+    if days >= 365 {
+        "Last year".to_string()
+    } else {
+        format!("Last {days} days")
+    }
+}
+
 fn period_picker(current: u32, p: &Pal) -> El {
     let mut seg = row()
         .padding(3.0)
@@ -1160,12 +1416,13 @@ fn period_picker(current: u32, p: &Pal) -> El {
         .box_shadow(glow_shadow(p.shadow.alpha(0.6), 2.0, 8.0, -2.0));
     for days in PERIODS {
         let active = days == current;
+        let short = period_label(days);
         let mut b = row()
             .key(format!("period-{days}"))
             .role("button")
-            .label(format!("{days} days"))
+            .label(period_name(days))
             .h(30.0)
-            .px(12.0)
+            .px(11.0)
             .center()
             .radius(9.0)
             .cursor(Cursor::Pointer)
@@ -1179,14 +1436,14 @@ fn period_picker(current: u32, p: &Pal) -> El {
                 )
                 .box_shadow(glow_shadow(p.glow.alpha(0.6), 4.0, 14.0, -4.0))
                 .child(
-                    text(format!("{days}d"))
+                    text(short)
                         .font(TextStyle::new(12.0, 700.0).features("'tnum' 1"))
                         .color(p.on_primary)
                         .single_line(),
                 );
         } else {
             b = b.hover_fill(p.card).press_scale(0.96).child(
-                text(format!("{days}d"))
+                text(short)
                     .font(TextStyle::new(12.0, 500.0).features("'tnum' 1"))
                     .color(p.text_secondary)
                     .single_line(),
@@ -1195,6 +1452,168 @@ fn period_picker(current: u32, p: &Pal) -> El {
         seg = seg.child(b);
     }
     seg
+}
+
+fn filter_chip(
+    key: String,
+    label: String,
+    active: bool,
+    tone: Color,
+    on_press: impl Fn(&mut App, &mut Tx) + 'static,
+    p: &Pal,
+) -> El {
+    let mut b = row()
+        .key(key)
+        .role("button")
+        .label(label.clone())
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(8.0)
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+        .child(
+            text(label)
+                .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
+                .color(if active { p.text } else { p.text_secondary })
+                .single_line(),
+        );
+    if active {
+        b = b.fill(tone.alpha(0.15)).border(1.0, tone.alpha(0.5));
+    } else {
+        b = b
+            .fill(Color::TRANSPARENT)
+            .border(1.0, Color::TRANSPARENT)
+            .hover_fill(p.card.alpha(0.7))
+            .hover_border(p.border_soft)
+            .press_scale(0.96);
+    }
+    b
+}
+
+/// Device + agent filter chips. Choices come from the period's facets so the
+/// bar never lists a device or agent that has nothing to show.
+fn filter_bar_el(s: &App, p: &Pal) -> El {
+    let report = s.report_current();
+    let agents: Vec<String> = report.map(|r| r.facets.agents.clone()).unwrap_or_default();
+    let devices: Vec<DeviceInfo> = report.map(|r| r.facets.devices.clone()).unwrap_or_default();
+    let label_style = || TextStyle::new(9.5, 600.0).tracking(1.1);
+
+    let mut dev_group = row()
+        .gap(4.0)
+        .items_center()
+        .child(
+            text("DEVICE")
+                .font(label_style())
+                .color(p.text_muted)
+                .single_line()
+                .mr(4.0),
+        )
+        .child(filter_chip(
+            "filter-device-all".to_string(),
+            "All devices".to_string(),
+            s.filter_device.is_none(),
+            p.primary,
+            |s, _| s.set_filter_device(None),
+            p,
+        ));
+    let mut seen_devices = HashSet::new();
+    for d in devices.iter().take(5) {
+        if !seen_devices.insert(d.device_id.clone()) {
+            continue;
+        }
+        let id = d.device_id.clone();
+        let active = s.filter_device.as_deref() == Some(id.as_str());
+        let tone = if d.is_local { p.primary } else { p.positive };
+        dev_group = dev_group.child(filter_chip(
+            format!("filter-device-{}", d.device_id),
+            device_label(d, true),
+            active,
+            tone,
+            move |s, _| s.set_filter_device(Some(id.clone())),
+            p,
+        ));
+    }
+    if let Some(cur) = &s.filter_device
+        && !seen_devices.contains(cur)
+    {
+        let id = cur.clone();
+        dev_group = dev_group.child(filter_chip(
+            "filter-device-selected".to_string(),
+            "Selected device".to_string(),
+            true,
+            p.primary,
+            move |s, _| s.set_filter_device(Some(id.clone())),
+            p,
+        ));
+    }
+
+    let mut agent_group = row()
+        .gap(4.0)
+        .items_center()
+        .child(
+            text("AGENT")
+                .font(label_style())
+                .color(p.text_muted)
+                .single_line()
+                .mr(4.0),
+        )
+        .child(filter_chip(
+            "filter-agent-all".to_string(),
+            "All agents".to_string(),
+            s.filter_agent.is_none(),
+            p.violet,
+            |s, _| s.set_filter_agent(None),
+            p,
+        ));
+    let mut seen_agents = HashSet::new();
+    for name in agents.iter().take(8) {
+        if !seen_agents.insert(name.clone()) {
+            continue;
+        }
+        let id = name.clone();
+        let active = s.filter_agent.as_deref() == Some(id.as_str());
+        agent_group = agent_group.child(filter_chip(
+            format!("filter-agent-{name}"),
+            agent_name(name),
+            active,
+            agent_tint(name, p),
+            move |s, _| s.set_filter_agent(Some(id.clone())),
+            p,
+        ));
+    }
+    if let Some(cur) = &s.filter_agent
+        && !seen_agents.contains(cur)
+    {
+        let id = cur.clone();
+        agent_group = agent_group.child(filter_chip(
+            "filter-agent-selected".to_string(),
+            agent_name(cur),
+            true,
+            p.violet,
+            move |s, _| s.set_filter_agent(Some(id.clone())),
+            p,
+        ));
+    }
+
+    col()
+        .key("filter-bar")
+        .w_full()
+        .gap(0.0)
+        .child(
+            row()
+                .w_full()
+                .px(24.0)
+                .py(8.0)
+                .gap(6.0)
+                .items_center()
+                .flex_wrap()
+                .fill(p.surface.alpha(0.55))
+                .child(dev_group)
+                .child(el().w(1.0).h(16.0).fill(p.border).mx(6.0))
+                .child(agent_group),
+        )
+        .child(hairline(p))
 }
 
 fn scan_button(s: &App, p: &Pal) -> El {
@@ -1250,10 +1669,10 @@ fn scan_button(s: &App, p: &Pal) -> El {
 /// (Windows) or traffic lights at the leading edge (macOS), so the editable
 /// content is padded clear of `leading`/`trailing`. The band drags the window.
 fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32) -> El {
-    let current = s.report.as_ref().filter(|r| r.days == s.period);
+    let current = s.report_current();
     let caption = match current {
         Some(r) => friendly_range(&r.from_day, &r.to_day),
-        None => format!("Last {} days", s.period),
+        None => period_name(s.period),
     };
     let updated = match current {
         Some(r) => format!("Updated {}", fmt_clock(r.generated_at_ms)),
@@ -1344,6 +1763,7 @@ fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32) -> El {
 struct Entry {
     name: String,
     mark_id: &'static str,
+    fallback: &'static Icon,
     tint: Color,
     tokens: u64,
     cost_micros: i64,
@@ -1357,6 +1777,7 @@ fn entries_agents(r: &Report, p: &Pal) -> Vec<Entry> {
         .map(|a| Entry {
             name: agent_name(&a.name),
             mark_id: marks::agent_mark(&a.name),
+            fallback: &ic::AGENTS,
             tint: agent_tint(&a.name, p),
             tokens: a.tokens,
             cost_micros: a.cost_micros,
@@ -1372,6 +1793,7 @@ fn entries_models(r: &Report, p: &Pal) -> Vec<Entry> {
         .map(|a| Entry {
             name: a.name.clone(),
             mark_id: marks::model_mark(&a.name),
+            fallback: &ic::MODELS,
             tint: p.primary,
             tokens: a.tokens,
             cost_micros: a.cost_micros,
@@ -1391,6 +1813,7 @@ fn entries_projects(r: &Report, p: &Pal) -> Vec<Entry> {
                 a.name.clone()
             },
             mark_id: "",
+            fallback: &ic::PROJECTS,
             tint: p.cyan,
             tokens: a.tokens,
             cost_micros: a.cost_micros,
@@ -1398,6 +1821,48 @@ fn entries_projects(r: &Report, p: &Pal) -> Vec<Entry> {
             share: a.share,
         })
         .collect()
+}
+
+fn entries_devices(r: &Report, p: &Pal) -> Vec<Entry> {
+    let palette = [p.positive, p.violet, p.cyan, p.warning];
+    r.devices
+        .iter()
+        .enumerate()
+        .map(|(i, d)| Entry {
+            name: if d.is_local {
+                format!("{} (this device)", d.name)
+            } else {
+                d.name.clone()
+            },
+            mark_id: "",
+            fallback: &ic::DEVICES,
+            tint: if d.is_local {
+                p.primary
+            } else {
+                palette[i % palette.len()]
+            },
+            tokens: d.tokens,
+            cost_micros: d.cost_micros,
+            calls: d.calls,
+            share: d.share,
+        })
+        .collect()
+}
+
+fn device_label(d: &DeviceInfo, compact: bool) -> String {
+    if d.is_local {
+        if compact {
+            if cfg!(target_os = "macos") {
+                "This Mac".to_string()
+            } else {
+                "This PC".to_string()
+            }
+        } else {
+            format!("{} (this device)", d.name)
+        }
+    } else {
+        d.name.clone()
+    }
 }
 
 fn today_hero(r: &Report, p: &Pal) -> El {
@@ -1768,11 +2233,37 @@ fn metric_toggle(cur: Metric, p: &Pal) -> El {
     seg
 }
 
+/// Chart series: daily points for up to ~4 months, weekly buckets for a year so
+/// the chart stays readable instead of squeezing 365 slivers into one card.
+fn chart_points(r: &Report) -> Vec<DayPoint> {
+    if r.days <= 120 || r.daily.is_empty() {
+        return r.daily.clone();
+    }
+    let buckets = 53usize;
+    let chunk = r.daily.len().div_ceil(buckets).max(1);
+    r.daily
+        .chunks(chunk)
+        .map(|days| {
+            let mut point = DayPoint {
+                day: days.last().map(|d| d.day.clone()).unwrap_or_default(),
+                ..DayPoint::default()
+            };
+            for d in days {
+                point.tokens += d.tokens;
+                point.cost_micros += d.cost_micros;
+                point.calls += d.calls;
+            }
+            point
+        })
+        .collect()
+}
+
 fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
     let metric = s.metric;
     let today = today_key();
-    let vals: Vec<f32> = r
-        .daily
+    let points = chart_points(r);
+    let weekly = r.days > 120;
+    let vals: Vec<f32> = points
         .iter()
         .map(|d| match metric {
             Metric::Tokens => d.tokens as f32,
@@ -1784,7 +2275,7 @@ fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
     let (bar_gap, top_r) = match n {
         0..=7 => (10.0, 6.0),
         8..=30 => (3.0, 4.0),
-        _ => (1.5, 2.5),
+        _ => (1.8, 2.5),
     };
     let mut bars = row()
         .w_full()
@@ -1801,7 +2292,7 @@ fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
             ],
         );
     for (i, v) in vals.iter().enumerate() {
-        let is_today = r.daily.get(i).map(|d| d.day == today).unwrap_or(false);
+        let is_today = points.get(i).map(|d| d.day == today).unwrap_or(false);
         let frac = if max > 0.0 {
             (v / max).clamp(0.0, 1.0)
         } else {
@@ -1832,13 +2323,19 @@ fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
     };
     let mut axis = row().w_full().justify_between();
     for i in picks {
-        if let Some(d) = r.daily.get(i) {
+        if let Some(d) = points.get(i) {
             let is_today = d.day == today;
             axis = axis.child(
-                text(day_label(&d.day, r.days))
-                    .font(TextStyle::new(9.5, if is_today { 600.0 } else { 500.0 }).tracking(0.2))
-                    .color(if is_today { p.primary_hi } else { p.text_muted })
-                    .single_line(),
+                text(if r.days > 120 {
+                    NaiveDate::parse_from_str(&d.day, "%Y-%m-%d")
+                        .map(|date| date.format("%b %-d").to_string())
+                        .unwrap_or_else(|_| d.day.clone())
+                } else {
+                    day_label(&d.day, r.days)
+                })
+                .font(TextStyle::new(9.5, if is_today { 600.0 } else { 500.0 }).tracking(0.2))
+                .color(if is_today { p.primary_hi } else { p.text_muted })
+                .single_line(),
             );
         }
     }
@@ -1855,9 +2352,11 @@ fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
                 .justify_between()
                 .child(card_header(
                     "Daily usage",
-                    match metric {
-                        Metric::Tokens => "Tokens processed per day",
-                        Metric::Cost => "Spend per day in USD",
+                    match (weekly, metric) {
+                        (false, Metric::Tokens) => "Tokens processed per day",
+                        (false, Metric::Cost) => "Spend per day in USD",
+                        (true, Metric::Tokens) => "Tokens processed per week",
+                        (true, Metric::Cost) => "Spend per week in USD",
                     },
                     p,
                 ))
@@ -1988,7 +2487,7 @@ fn th(label: &str, w: Option<f32>, grow: bool, end: bool, p: &Pal) -> El {
 fn small_tile(s: &App, e: &Entry, size: f32, p: &Pal) -> El {
     match s.marks.get(e.mark_id) {
         Some(im) => mark_tile(Some(im), &e.name, e.tint, size, p),
-        None => icon_tile(&ic::PROJECTS, p.text_muted, size),
+        None => icon_tile(e.fallback, e.tint, size),
     }
 }
 
@@ -2017,7 +2516,7 @@ fn breakdown_card(
                 .single_line(),
         );
         let tile = if e.mark_id.is_empty() {
-            icon_tile(&ic::PROJECTS, p.text_muted, 22.0)
+            icon_tile(e.fallback, p.text_muted, 22.0)
         } else {
             match s.marks.get(e.mark_id) {
                 Some(im) => mark_tile(Some(im), &e.name, e.tint, 22.0, p),
@@ -2244,8 +2743,13 @@ fn sessions_card(r: &Report, s: &App, p: &Pal) -> El {
             ses.project.clone()
         };
         let meta = format!(
-            "{} · {} · {}",
+            "{} · {} · {} · {}",
             name,
+            if ses.device.is_empty() {
+                "unknown device"
+            } else {
+                &ses.device
+            },
             if ses.model.is_empty() {
                 "unknown"
             } else {
@@ -2324,51 +2828,148 @@ fn sessions_card(r: &Report, s: &App, p: &Pal) -> El {
     )
 }
 
+/// Per-device mini cards; clicking one filters every panel to that device.
+fn devices_strip(r: &Report, p: &Pal) -> El {
+    let palette = [p.positive, p.violet, p.cyan, p.warning];
+    let mut strip = row()
+        .key("devices-strip")
+        .w_full()
+        .gap(14.0)
+        .items_stretch()
+        .flex_wrap();
+    for (i, d) in r.devices.iter().take(4).enumerate() {
+        let tint = if d.is_local {
+            p.primary
+        } else {
+            palette[i % palette.len()]
+        };
+        let id = d.device_id.clone();
+        let name = if d.is_local {
+            format!("{} (this device)", d.name)
+        } else {
+            d.name.clone()
+        };
+        let sub = if d.is_local {
+            format!("This computer · {} calls", fmt_int(d.calls))
+        } else {
+            format!("{} · {} calls", d.platform, fmt_int(d.calls))
+        };
+        strip = strip.child(
+            glass(16.0, tint, p)
+                .key(format!("device-card-{}", d.device_id))
+                .role("button")
+                .label(format!("Filter by {name}"))
+                .grow(1.0)
+                .min_w(260.0)
+                .padding(14.0)
+                .gap(10.0)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut App, _: &mut Tx| {
+                    let next = if s.filter_device.as_deref() == Some(id.as_str()) {
+                        None
+                    } else {
+                        Some(id.clone())
+                    };
+                    s.set_filter_device(next);
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(10.0)
+                        .child(icon_tile(&ic::DEVICES, tint, 32.0))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(name)
+                                        .font(st_name())
+                                        .color(p.text)
+                                        .single_line()
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(sub)
+                                        .font(TextStyle::new(10.5, 400.0))
+                                        .color(p.text_muted)
+                                        .single_line()
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            col()
+                                .items_end()
+                                .gap(2.0)
+                                .child(
+                                    text(fmt_tokens(d.tokens))
+                                        .font(st_num())
+                                        .color(p.text)
+                                        .single_line(),
+                                )
+                                .child(
+                                    text(fmt_usd(d.cost_micros))
+                                        .font(st_mono(10.5, 500.0))
+                                        .color(p.text_muted)
+                                        .single_line(),
+                                ),
+                        ),
+                )
+                .child(flex_bar(d.share, tint, p, 5.0)),
+        );
+    }
+    strip
+}
+
 fn overview(r: &Report, s: &App, p: &Pal) -> El {
-    col()
+    let mut page = col()
         .key("tab-overview")
         .w_full()
         .gap(16.0)
         .child(today_hero(r, p))
-        .child(stat_row(r, p))
-        .child(
-            row()
-                .w_full()
-                .gap(16.0)
-                .items_stretch()
-                .child(daily_card(r, s, p))
-                .child(agent_split_card(r, s, p)),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(16.0)
-                .items_stretch()
-                .child(breakdown_card(
-                    "models-card",
-                    "Top models",
-                    "By token volume",
-                    &entries_models(r, p),
-                    s,
-                    p,
-                ))
-                .child(breakdown_card(
-                    "projects-card",
-                    "Top projects",
-                    "Where the work happened",
-                    &entries_projects(r, p),
-                    s,
-                    p,
-                )),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(16.0)
-                .items_stretch()
-                .child(tools_card(r, false, "tools-card", p).grow(1.35).min_w(0.0))
-                .child(sessions_card(r, s, p).grow(1.0).min_w(0.0)),
-        )
+        .child(stat_row(r, p));
+    if !r.devices.is_empty() && (s.sync.is_some() || r.facets.devices.len() > 1) {
+        page = page.child(devices_strip(r, p));
+    }
+    page.child(
+        row()
+            .w_full()
+            .gap(16.0)
+            .items_stretch()
+            .child(daily_card(r, s, p))
+            .child(agent_split_card(r, s, p)),
+    )
+    .child(
+        row()
+            .w_full()
+            .gap(16.0)
+            .items_stretch()
+            .child(breakdown_card(
+                "models-card",
+                "Top models",
+                "By token volume",
+                &entries_models(r, p),
+                s,
+                p,
+            ))
+            .child(breakdown_card(
+                "projects-card",
+                "Top projects",
+                "Where the work happened",
+                &entries_projects(r, p),
+                s,
+                p,
+            )),
+    )
+    .child(
+        row()
+            .w_full()
+            .gap(16.0)
+            .items_stretch()
+            .child(tools_card(r, false, "tools-card", p).grow(1.35).min_w(0.0))
+            .child(sessions_card(r, s, p).grow(1.0).min_w(0.0)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2724,16 +3325,26 @@ fn sessions_tab(r: &Report, s: &App, p: &Pal) -> El {
                 .radius(8.0)
                 .child(row().w(134.0).child(chip))
                 .child(
-                    text(if ses.project.is_empty() {
-                        "No project".to_string()
-                    } else {
-                        ses.project.clone()
-                    })
-                    .font(st_name())
-                    .color(p.text)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(if ses.project.is_empty() {
+                                "No project".to_string()
+                            } else {
+                                ses.project.clone()
+                            })
+                            .font(st_name())
+                            .color(p.text)
+                            .truncate(),
+                        )
+                        .child(
+                            text(ses.device.clone())
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(p.text_muted)
+                                .truncate(),
+                        ),
                 )
                 .child(
                     row().w(190.0).child(
@@ -2799,6 +3410,465 @@ fn sessions_tab(r: &Report, s: &App, p: &Pal) -> El {
 }
 
 // ---------------------------------------------------------------------------
+// Devices + Sync tabs
+// ---------------------------------------------------------------------------
+
+fn devices_tab(r: &Report, s: &App, p: &Pal) -> El {
+    breakdown_tab(
+        "tab-devices",
+        "tab-chart-devices",
+        "Devices",
+        "Token usage per computer on this account",
+        "Tokens by device",
+        "Share of processed tokens",
+        &ic::DEVICES,
+        p.positive,
+        &entries_devices(r, p),
+        &fmt_tokens(r.totals.tokens),
+        "tokens in period",
+        s,
+        p,
+    )
+}
+
+fn sync_primary_button(
+    key: &'static str,
+    label: &str,
+    on_press: impl Fn(&mut App, &mut Tx) + 'static,
+    p: &Pal,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label.to_string())
+        .h(40.0)
+        .px(16.0)
+        .center()
+        .radius(10.0)
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+        .fill(p.primary)
+        .linear_gradient(
+            PI,
+            [(0.0, p.primary_hi), (0.45, p.primary), (1.0, p.primary_lo)],
+        )
+        .border(1.0, p.primary_hi.alpha(0.45))
+        .hover_brightness(1.08)
+        .press_scale(0.97)
+        .child(
+            text(label.to_string())
+                .font(TextStyle::new(12.5, 700.0))
+                .color(p.on_primary)
+                .single_line(),
+        )
+}
+
+fn sync_ghost_button(
+    key: &'static str,
+    label: &str,
+    tone: Color,
+    on_press: impl Fn(&mut App, &mut Tx) + 'static,
+    p: &Pal,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label.to_string())
+        .h(40.0)
+        .px(14.0)
+        .center()
+        .radius(10.0)
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+        .fill(p.card)
+        .border(1.0, p.border)
+        .hover_fill(p.raised)
+        .hover_border(p.border_hi)
+        .press_scale(0.97)
+        .child(
+            text(label.to_string())
+                .font(TextStyle::new(12.5, 600.0))
+                .color(tone)
+                .single_line(),
+        )
+}
+
+fn sync_status_line(s: &App, p: &Pal) -> El {
+    let mut line = row().w_full().items_center().gap(8.0);
+    if s.sync_busy {
+        line = line
+            .child(
+                svg_icon(&ic::SYNC, 15.0)
+                    .color(p.warning)
+                    .looping(LoopSpec::rotation(1.1).essential(true)),
+            )
+            .child(
+                text("Syncing encrypted shards…")
+                    .font(st_caption())
+                    .color(p.text_secondary)
+                    .single_line(),
+            );
+    } else if let Some(err) = &s.sync_error {
+        line = line.child(
+            text(format!("Sync problem: {}", tail(err, 240)))
+                .font(TextStyle::new(12.0, 500.0))
+                .color(p.negative)
+                .wrap(),
+        );
+    } else if let Some(out) = &s.sync_last {
+        line = line.child(
+            text(format!("Last sync · {}", out.one_line()))
+                .font(st_caption())
+                .color(p.text_secondary)
+                .single_line(),
+        );
+    }
+    line
+}
+
+fn sync_setup_card(s: &App, p: &Pal) -> El {
+    let folder_input = text_input(&s.sync_folder, TextStyle::new(13.0, 400.0))
+        .key("sync-folder")
+        .label("Vault folder path")
+        .placeholder("Path to a folder your cloud drive syncs", p.text_muted)
+        .color(p.text)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(40.0)
+        .px(12.0)
+        .radius(10.0)
+        .fill(p.bg.alpha(0.7))
+        .border(1.0, p.border)
+        .on_edit(|s: &mut App| &mut s.sync_folder);
+    let code_input = text_input(&s.sync_code_input, TextStyle::new(13.0, 400.0))
+        .key("sync-code")
+        .label("Pairing code")
+        .placeholder(
+            "Paste the pairing code from the other computer",
+            p.text_muted,
+        )
+        .color(p.text)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(40.0)
+        .px(12.0)
+        .radius(10.0)
+        .fill(p.bg.alpha(0.7))
+        .border(1.0, p.border)
+        .on_edit(|s: &mut App| &mut s.sync_code_input);
+
+    card("sync-setup", p.primary, p)
+        .gap(10.0)
+        .child(card_header(
+            "Share usage across your computers",
+            "Point both computers at the same folder your cloud drive already syncs — Google Drive, OneDrive, iCloud Drive, Dropbox or Syncthing. Widetok writes only encrypted files there.",
+            p,
+        ))
+        .child(el().h(4.0))
+        .child(section_label("VAULT FOLDER PATH", p))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(folder_input)
+                .child(sync_primary_button(
+                    "sync-create",
+                    "Create vault",
+                    |s: &mut App, _: &mut Tx| s.sync_create(),
+                    p,
+                )),
+        )
+        .child(
+            text("On your first computer choose Create vault. You'll get a pairing code to paste on the next one.")
+                .font(st_caption())
+                .color(p.text_muted)
+                .wrap(),
+        )
+        .child(el().h(2.0))
+        .child(hairline(p))
+        .child(el().h(2.0))
+        .child(section_label("JOIN A VAULT FROM ANOTHER COMPUTER", p))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(code_input)
+                .child(sync_ghost_button(
+                    "sync-join",
+                    "Join vault",
+                    p.primary_hi,
+                    |s: &mut App, _: &mut Tx| s.sync_join(),
+                    p,
+                )),
+        )
+        .child(
+            text("Enter the same cloud folder path on both computers, then paste the pairing code. The first sync waits until the cloud drive has downloaded the vault folder.")
+                .font(st_caption())
+                .color(p.text_muted)
+                .wrap(),
+        )
+        .child(sync_status_line(s, p))
+}
+
+fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
+    let report = s.report_current();
+    let local_name = report
+        .and_then(|r| r.facets.devices.iter().find(|d| d.is_local))
+        .map(|d| d.name.clone())
+        .unwrap_or_else(wt_store::hostname);
+    let code = sync::connect_code(&cfg.vault_id, &cfg.key).unwrap_or_default();
+    let copy_code = code.clone();
+    let short_id: String = cfg.vault_id.chars().take(8).collect();
+    let mut c = card("sync-connected", p.positive, p)
+        .gap(12.0)
+        .child(card_header(
+            "Vault connected",
+            "Usage from every device on this vault is merged into this app after each sync.",
+            p,
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(28.0)
+                .flex_wrap()
+                .child(
+                    col().gap(3.0).child(section_label("THIS DEVICE", p)).child(
+                        text(local_name)
+                            .font(TextStyle::new(13.0, 600.0))
+                            .color(p.text)
+                            .single_line(),
+                    ),
+                )
+                .child(
+                    col().gap(3.0).child(section_label("VAULT ID", p)).child(
+                        text(short_id)
+                            .font(st_mono(12.0, 500.0))
+                            .color(p.text_secondary)
+                            .single_line(),
+                    ),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(3.0)
+                .child(section_label("VAULT FOLDER", p))
+                .child(
+                    text(cfg.folder.display().to_string())
+                        .font(st_mono(12.0, 500.0))
+                        .color(p.text_secondary)
+                        .wrap()
+                        .selectable(true),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .flex_wrap()
+                .child(sync_primary_button(
+                    "sync-now",
+                    "Sync now",
+                    |s: &mut App, _: &mut Tx| s.sync_run(),
+                    p,
+                ))
+                .child(sync_ghost_button(
+                    "sync-toggle-code",
+                    if s.show_code {
+                        "Hide pairing code"
+                    } else {
+                        "Show pairing code"
+                    },
+                    p.primary_hi,
+                    |s: &mut App, _: &mut Tx| s.show_code = !s.show_code,
+                    p,
+                ))
+                .child(sync_ghost_button(
+                    "sync-leave",
+                    "Leave vault",
+                    p.negative,
+                    |s: &mut App, _: &mut Tx| s.sync_leave(),
+                    p,
+                )),
+        );
+    if s.show_code && !code.is_empty() {
+        c = c.child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .padding(14.0)
+                .radius(12.0)
+                .fill(p.bg.alpha(0.7))
+                .border(1.0, p.border)
+                .child(section_label("PAIRING CODE", p))
+                .child(
+                    text("Paste this on your other computer under Sync → Join vault. Anyone with this code can read this vault, so keep it between your devices.")
+                        .font(st_caption())
+                        .color(p.text_muted)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .items_center()
+                        .child(
+                            text(code)
+                                .key("sync-code-value")
+                                .font(st_mono(11.5, 500.0))
+                                .color(p.text)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap()
+                                .selectable(true),
+                        )
+                        .child(sync_ghost_button(
+                            "sync-copy-code",
+                            "Copy",
+                            p.primary_hi,
+                            move |_: &mut App, tx: &mut Tx| tx.copy(copy_code.clone()),
+                            p,
+                        )),
+                ),
+        );
+    }
+    c = c.child(sync_status_line(s, p));
+    if let Some(out) = &s.sync_last {
+        for err in out.errors.iter().take(4) {
+            c = c.child(
+                text(format!("· {}", tail(err, 200)))
+                    .font(st_caption())
+                    .color(p.negative)
+                    .wrap(),
+            );
+        }
+    }
+    c
+}
+
+fn sync_devices_card(report: Option<&Report>, p: &Pal) -> El {
+    let mut c = card("sync-devices", p.positive, p)
+        .gap(10.0)
+        .child(card_header(
+            "Devices on this vault",
+            "Token totals for the selected period. Press Sync now after the other computer has scanned.",
+            p,
+        ));
+    let devices: &[DeviceInfo] = report.map(|r| r.facets.devices.as_slice()).unwrap_or(&[]);
+    if devices.len() <= 1 && !devices.iter().any(|d| !d.is_local) {
+        return c.child(empty_note(
+            "No other computer has synced yet. Install Widetok on your other computer, join this vault with the pairing code, then press Sync now here.",
+            p,
+        ));
+    }
+    for (i, d) in devices.iter().enumerate() {
+        if i > 0 {
+            c = c.child(hairline(p));
+        }
+        let tint = if d.is_local {
+            p.primary
+        } else {
+            [p.positive, p.violet, p.cyan, p.warning][i % 4]
+        };
+        let usage = report.and_then(|r| r.devices.iter().find(|u| u.device_id == d.device_id));
+        let seen = if d.is_local {
+            "This computer".to_string()
+        } else {
+            format!("Last synced {}", fmt_when(d.last_seen_ms))
+        };
+        c = c.child(
+            row()
+                .w_full()
+                .py(4.0)
+                .gap(12.0)
+                .items_center()
+                .child(icon_tile(&ic::DEVICES, tint, 30.0))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(7.0)
+                                .child(
+                                    text(d.name.clone())
+                                        .font(st_name())
+                                        .color(p.text)
+                                        .single_line(),
+                                )
+                                .child(if d.is_local {
+                                    pill("THIS DEVICE", p.primary)
+                                } else {
+                                    pill(&d.platform, tint)
+                                }),
+                        )
+                        .child(
+                            text(seen)
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(p.text_muted)
+                                .single_line(),
+                        ),
+                )
+                .child(
+                    col()
+                        .items_end()
+                        .gap(2.0)
+                        .child(
+                            text(
+                                usage
+                                    .map(|u| fmt_tokens(u.tokens))
+                                    .unwrap_or_else(|| "—".to_string()),
+                            )
+                            .font(st_num())
+                            .color(p.text)
+                            .single_line(),
+                        )
+                        .child(
+                            text(usage.map(|u| fmt_usd(u.cost_micros)).unwrap_or_default())
+                                .font(st_mono(10.5, 500.0))
+                                .color(p.text_muted)
+                                .single_line(),
+                        ),
+                ),
+        );
+    }
+    c
+}
+
+fn sync_tab(s: &App, p: &Pal) -> El {
+    let report = s.report_current();
+    let device_count = report.map(|r| r.facets.devices.len()).unwrap_or(0);
+    let (stat, label) = if s.sync.is_some() {
+        (device_count.to_string(), "devices on this vault")
+    } else {
+        ("Off".to_string(), "sync not configured")
+    };
+    let mut page = col().key("tab-sync").w_full().gap(16.0).child(tab_hero(
+        "Sync",
+        "End-to-end encrypted usage across your computers",
+        &ic::SYNC,
+        p.primary,
+        &stat,
+        label,
+        p,
+    ));
+    match &s.sync {
+        None => page = page.child(sync_setup_card(s, p)),
+        Some(cfg) => {
+            page = page
+                .child(sync_connected_card(s, cfg, p))
+                .child(sync_devices_card(report, p));
+        }
+    }
+    page
+}
+
+// ---------------------------------------------------------------------------
 // Frame assembly
 // ---------------------------------------------------------------------------
 
@@ -2840,7 +3910,7 @@ fn placeholder(
 }
 
 fn content_el(s: &App, p: &Pal) -> El {
-    let report = s.report.as_ref().filter(|r| r.days == s.period);
+    let report = s.report_current();
     let body = match report {
         None => match &s.error {
             Some(err) => placeholder(
@@ -2921,8 +3991,10 @@ fn content_el(s: &App, p: &Pal) -> El {
                 s,
                 p,
             ),
+            Tab::Devices => devices_tab(r, s, p),
             Tab::Tools => tools_tab(r, p),
             Tab::Sessions => sessions_tab(r, s, p),
+            Tab::Sync => sync_tab(s, p),
         },
     };
     col()
@@ -2958,6 +4030,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             PI,
             [(0.0, p.bg_soft.alpha(0.95)), (0.26, p.bg), (1.0, p.bg)],
         )
+        .child(filter_bar_el(s, &p))
         .child(
             col()
                 .key("content-scroll")
@@ -3029,6 +4102,39 @@ fn scene_collapsed(s: &mut App) {
     s.sidebar_open = false;
 }
 
+fn scene_devices(s: &mut App) {
+    s.tab = Tab::Devices;
+}
+
+fn scene_year(s: &mut App) {
+    s.period = 365;
+    s.report = initial_report(365);
+}
+
+fn scene_sync(s: &mut App) {
+    s.tab = Tab::Sync;
+    s.sync = None;
+    s.sync_folder = TextEdit::new("C:\\Users\\You\\Google Drive\\WidetokVault");
+}
+
+fn scene_sync_on(s: &mut App) {
+    s.tab = Tab::Sync;
+    s.sync = Some(SyncConfig {
+        folder: Path::new("C:\\Users\\You\\Google Drive\\WidetokVault").to_path_buf(),
+        vault_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90".to_string(),
+        key: "A".repeat(43),
+    });
+    s.show_code = true;
+    s.sync_last = Some(SyncOutcome {
+        exported_frames: 1,
+        exported_records: 42,
+        imported_frames: 2,
+        imported_records: 318,
+        devices: 1,
+        errors: Vec::new(),
+    });
+}
+
 fn main() {
     if let Some(png) = app_icon_png() {
         let _ = rune::set_app_icon(png);
@@ -3046,6 +4152,10 @@ fn main() {
             ("noir-overview", scene_noir_overview),
             ("cost", scene_cost),
             ("collapsed", scene_collapsed),
+            ("devices", scene_devices),
+            ("year", scene_year),
+            ("sync", scene_sync),
+            ("sync-on", scene_sync_on),
         ],
         setup: Some(setup),
         poll: Some(poll),
@@ -3072,7 +4182,7 @@ fn main() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
-    use wt_store::report::{SessionRow, Totals};
+    use wt_store::report::{DeviceRow, Facets, Filter, SessionRow, Totals};
 
     fn row(name: &str, tokens: u64, cost: i64, calls: u64) -> Row {
         Row {
@@ -3096,11 +4206,58 @@ mod tests {
                 calls: 120,
             })
             .collect();
+        let local_device = DeviceInfo {
+            device_id: "dev-local".to_string(),
+            name: "DESKTOP-VONE".to_string(),
+            platform: "Windows".to_string(),
+            is_local: true,
+            last_seen_ms: today.timestamp_millis(),
+        };
+        let mac_device = DeviceInfo {
+            device_id: "dev-mac".to_string(),
+            name: "MacBook-Pro".to_string(),
+            platform: "macOS".to_string(),
+            is_local: false,
+            last_seen_ms: today.timestamp_millis() - 60_000,
+        };
         Report {
             generated_at_ms: today.timestamp_millis(),
             days,
             from_day: "2026-11-29".to_string(),
             to_day: today.format("%Y-%m-%d").to_string(),
+            filter: Filter::default(),
+            devices: vec![
+                DeviceRow {
+                    device_id: local_device.device_id.clone(),
+                    name: local_device.name.clone(),
+                    platform: local_device.platform.clone(),
+                    is_local: true,
+                    tokens: 800_000_000,
+                    cost_micros: 100_000_000,
+                    calls: calls.saturating_sub(3152),
+                    share: 800_000_000.0 / 1_262_000_000.0,
+                    last_ts_ms: today.timestamp_millis(),
+                },
+                DeviceRow {
+                    device_id: mac_device.device_id.clone(),
+                    name: mac_device.name.clone(),
+                    platform: mac_device.platform.clone(),
+                    is_local: false,
+                    tokens: 462_000_000,
+                    cost_micros: 68_420_000,
+                    calls: 3152,
+                    share: 462_000_000.0 / 1_262_000_000.0,
+                    last_ts_ms: today.timestamp_millis() - 60_000,
+                },
+            ],
+            facets: Facets {
+                agents: vec![
+                    "omp".to_string(),
+                    "opencode".to_string(),
+                    "codex".to_string(),
+                ],
+                devices: vec![local_device, mac_device],
+            },
             totals: Totals {
                 tokens: 1_262_000_000,
                 cost_micros: 168_420_000,
@@ -3164,6 +4321,7 @@ mod tests {
             sessions: vec![SessionRow {
                 agent: "opencode".to_string(),
                 session_id: "ses_1".to_string(),
+                device: "DESKTOP-VONE".to_string(),
                 project: "vone-windows-main".to_string(),
                 model: "deepseek-v4.1-flash-free".to_string(),
                 ts_ms: today.timestamp_millis() - 3_600_000,
@@ -3181,6 +4339,8 @@ mod tests {
             tab: Tab::Overview,
             period: report.days,
             metric: Metric::Tokens,
+            filter_device: None,
+            filter_agent: None,
             theme: ThemeId::Widetok,
             saved_theme: ThemeId::Widetok,
             sidebar_open: true,
@@ -3193,6 +4353,13 @@ mod tests {
             inbox: msg_rx,
             waker_slot: Arc::new(Mutex::new(None)),
             marks: Marks::load(noop_waker()),
+            sync: None,
+            sync_busy: false,
+            sync_last: None,
+            sync_error: None,
+            sync_folder: TextEdit::default(),
+            sync_code_input: TextEdit::default(),
+            show_code: false,
         };
         (app, job_rx, msg_tx)
     }
@@ -3212,7 +4379,14 @@ mod tests {
         for key in [
             "nav-overview",
             "sidebar-toggle",
-            "period-30",
+            "period-365",
+            "filter-bar",
+            "filter-device-all",
+            "filter-device-dev-mac",
+            "filter-agent-all",
+            "filter-agent-codex",
+            "devices-strip",
+            "device-card-dev-mac",
             "stat-today",
             "stat-tokens",
             "stat-cost",
@@ -3286,8 +4460,10 @@ mod tests {
             ("nav-agents", Tab::Agents, "tab-agents"),
             ("nav-models", Tab::Models, "tab-models"),
             ("nav-projects", Tab::Projects, "tab-projects"),
+            ("nav-devices", Tab::Devices, "tab-devices"),
             ("nav-tools", Tab::Tools, "chart-tools"),
             ("nav-sessions", Tab::Sessions, "tab-sessions"),
+            ("nav-sync", Tab::Sync, "tab-sync"),
             ("nav-overview", Tab::Overview, "stat-tokens"),
         ] {
             rt.click(key);
@@ -3313,7 +4489,7 @@ mod tests {
         assert_eq!(rt.state.period, 7);
         assert!(rt.state.loading);
         match jobs.try_recv() {
-            Ok(Job::Load { days: 7 }) => {}
+            Ok(Job::Load { query }) if query.days == 7 => {}
             _ => panic!("expected a Load job for 7 days"),
         }
         rt.frame(0.016);
@@ -3335,10 +4511,7 @@ mod tests {
         rt.click("scan-now");
         assert!(rt.state.scanning);
         match jobs.try_recv() {
-            Ok(Job::Scan {
-                days: 30,
-                full: false,
-            }) => {}
+            Ok(Job::Scan { query, full }) if query.days == 30 && !full => {}
             _ => panic!("expected an incremental 30-day scan"),
         }
         rt.frame(0.016);
@@ -3426,5 +4599,199 @@ mod tests {
         let (t, c) = delta_chip(delta(4169.7, 100.0), false, &w);
         assert_eq!(t, "41.7x");
         assert_eq!(c, w.info);
+    }
+
+    #[test]
+    fn year_period_requests_365_days() {
+        let (app, jobs, msgs) = test_app(fixture(30, 7152));
+        let mut rt = Runtime::new(app, view, (1280.0, 860.0), env());
+        rt.frame(0.0);
+        assert_eq!(period_label(365), "1y");
+        assert_eq!(period_label(90), "90d");
+        rt.click("period-365");
+        assert_eq!(rt.state.period, 365);
+        match jobs.try_recv() {
+            Ok(Job::Load { query }) if query.days == 365 => {}
+            _ => panic!("expected a Load job for 365 days"),
+        }
+        msgs.send(Msg::Loaded(Box::new(fixture(365, 9000))))
+            .unwrap();
+        assert!(rt.state.drain());
+        rt.frame(0.016);
+        assert!(rt.presented("chart-daily").is_some());
+        assert!(rt.state.report_current().is_some());
+    }
+
+    #[test]
+    fn filter_chips_reload_with_device_and_agent_scope() {
+        let (app, jobs, msgs) = test_app(fixture(30, 7152));
+        let mut rt = Runtime::new(app, view, (1280.0, 1100.0), env());
+        rt.frame(0.0);
+        rt.click("filter-device-dev-mac");
+        assert_eq!(rt.state.filter_device.as_deref(), Some("dev-mac"));
+        match jobs.try_recv() {
+            Ok(Job::Load { query }) => {
+                assert_eq!(query.device.as_deref(), Some("dev-mac"));
+                assert_eq!(query.agent, None);
+            }
+            _ => panic!("expected a filtered Load job"),
+        }
+        let mut mac = fixture(30, 7152);
+        mac.filter.device = Some("dev-mac".to_string());
+        msgs.send(Msg::Loaded(Box::new(mac))).unwrap();
+        assert!(rt.state.drain());
+        rt.frame(0.016);
+        assert!(rt.state.report_current().is_some());
+        assert!(!rt.state.loading);
+        rt.click("filter-agent-codex");
+        assert_eq!(rt.state.filter_agent.as_deref(), Some("codex"));
+        match jobs.try_recv() {
+            Ok(Job::Load { query }) => {
+                assert_eq!(query.device.as_deref(), Some("dev-mac"));
+                assert_eq!(query.agent.as_deref(), Some("codex"));
+            }
+            _ => panic!("expected a device+agent Load job"),
+        }
+        // A reply for the unfiltered scope must not land in the filtered view.
+        msgs.send(Msg::Loaded(Box::new(fixture(30, 7152)))).unwrap();
+        assert!(rt.state.drain());
+        assert!(rt.state.loading);
+        rt.frame(0.032);
+        assert!(rt.presented("state-loading").is_some());
+        let mut scoped = fixture(30, 7152);
+        scoped.filter = Filter {
+            device: Some("dev-mac".to_string()),
+            agent: Some("codex".to_string()),
+        };
+        msgs.send(Msg::Loaded(Box::new(scoped))).unwrap();
+        assert!(rt.state.drain());
+        assert!(!rt.state.loading);
+        rt.frame(0.048);
+        rt.click("filter-device-all");
+        assert_eq!(rt.state.filter_device, None);
+        rt.click("filter-agent-all");
+        assert_eq!(rt.state.filter_agent, None);
+    }
+
+    #[test]
+    fn devices_tab_shows_both_machines() {
+        let (mut app, _jobs, _msgs) = test_app(fixture(30, 7152));
+        app.tab = Tab::Devices;
+        let mut rt = Runtime::new(app, view, (1280.0, 1000.0), env());
+        rt.frame(0.0);
+        for key in ["tab-devices", "tab-chart-devices", "breakdown-table"] {
+            assert!(rt.presented(key).is_some(), "missing {key}");
+        }
+        let pal = ThemeId::Widetok.pal();
+        let entries = entries_devices(rt.state.report.as_ref().unwrap(), &pal);
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].name.contains("this device"));
+        assert_eq!(entries[1].name, "MacBook-Pro");
+    }
+
+    #[test]
+    fn sync_setup_creates_and_leaves_a_vault() {
+        let (mut app, jobs, msgs) = test_app(fixture(30, 7152));
+        app.tab = Tab::Sync;
+        app.sync_folder = TextEdit::new("C:\\Drive\\WidetokVault");
+        let mut rt = Runtime::new(app, view, (1280.0, 1000.0), env());
+        rt.frame(0.0);
+        assert!(rt.presented("sync-setup").is_some());
+        rt.click("sync-create");
+        assert!(rt.state.sync_busy);
+        match jobs.try_recv() {
+            Ok(Job::Sync {
+                action: SyncAction::Create { folder },
+                ..
+            }) => assert_eq!(folder, "C:\\Drive\\WidetokVault"),
+            _ => panic!("expected a Create sync job"),
+        }
+        let cfg = SyncConfig {
+            folder: Path::new("C:\\Drive\\WidetokVault").to_path_buf(),
+            vault_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90".to_string(),
+            key: "A".repeat(43),
+        };
+        let expected_code = sync::connect_code(&cfg.vault_id, &cfg.key).unwrap();
+        msgs.send(Msg::Synced(Box::new(SyncUpdate {
+            config: Some(cfg.clone()),
+            outcome: Some(SyncOutcome {
+                exported_records: 5,
+                imported_records: 7,
+                devices: 1,
+                ..Default::default()
+            }),
+            error: None,
+        })))
+        .unwrap();
+        assert!(rt.state.drain());
+        assert!(rt.state.sync.is_some());
+        assert!(!rt.state.sync_busy);
+        assert!(rt.state.show_code);
+        assert_eq!(rt.state.sync_last.as_ref().unwrap().imported_records, 7);
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(rt.presented("sync-connected").is_some());
+        assert!(rt.presented("sync-code-value").is_some());
+        assert_eq!(expected_code.len(), 70);
+        rt.click("sync-now");
+        match jobs.try_recv() {
+            Ok(Job::Sync {
+                action: SyncAction::Run,
+                ..
+            }) => {}
+            _ => panic!("expected a Run sync job"),
+        }
+        msgs.send(Msg::Synced(Box::new(SyncUpdate {
+            config: Some(cfg),
+            outcome: Some(SyncOutcome::default()),
+            error: None,
+        })))
+        .unwrap();
+        assert!(rt.state.drain());
+        rt.click("sync-leave");
+        match jobs.try_recv() {
+            Ok(Job::Sync {
+                action: SyncAction::Leave,
+                ..
+            }) => {}
+            _ => panic!("expected a Leave sync job"),
+        }
+        msgs.send(Msg::Synced(Box::new(SyncUpdate {
+            config: None,
+            outcome: None,
+            error: None,
+        })))
+        .unwrap();
+        assert!(rt.state.drain());
+        assert!(rt.state.sync.is_none());
+        rt.invalidate();
+        rt.frame(0.032);
+        assert!(rt.presented("sync-setup").is_some());
+    }
+
+    #[test]
+    fn year_chart_buckets_days_into_weeks() {
+        let mut r = fixture(30, 10);
+        r.days = 365;
+        let today = Local::now();
+        r.daily = (0..365)
+            .rev()
+            .map(|back| DayPoint {
+                day: (today - chrono::Duration::days(back))
+                    .format("%Y-%m-%d")
+                    .to_string(),
+                tokens: 1_000,
+                cost_micros: 10,
+                calls: 1,
+            })
+            .collect();
+        let points = chart_points(&r);
+        assert!(points.len() <= 53, "{} buckets", points.len());
+        assert_eq!(points.iter().map(|p| p.tokens).sum::<u64>(), 365_000);
+        assert_eq!(
+            points.last().unwrap().day,
+            today.format("%Y-%m-%d").to_string()
+        );
+        assert_eq!(chart_points(&fixture(30, 10)).len(), 14);
     }
 }

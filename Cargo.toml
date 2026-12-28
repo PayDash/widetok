@@ -26,6 +26,10 @@ thiserror = "2"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+chacha20poly1305 = "0.10"
+base64 = "0.22"
+getrandom = "0.3"
+hostname = "0.4"
 
 # Every Rune dependency must share the exact same git URL and rev.
 rune = { git = "https://github.com/anomalyco/rune", rev = "5cd6a1aea5cf4aabc5ffedd46853a6fdda01ea62" }

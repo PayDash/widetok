@@ -75,6 +75,18 @@ pub static DAYS: Icon = Icon {
     body: r#"<rect x="3" y="5" width="18" height="16" rx="3.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3.4 10h17.2M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="15" r="1.7" fill="currentColor"/>"#,
 };
 
+pub static DEVICES: Icon = Icon {
+    name: "wt-devices",
+    view: 24.0,
+    body: r#"<rect x="2.5" y="4.5" width="13" height="9.5" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M6 18.5h6M9 14v4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><rect x="16.5" y="8.5" width="5" height="10" rx="1.6" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="19" cy="16" r="0.7" fill="currentColor"/>"#,
+};
+
+pub static SYNC: Icon = Icon {
+    name: "wt-sync",
+    view: 24.0,
+    body: r#"<path d="M4 11.5A8 8 0 0 1 18.2 6l1.8 2M20 3.8V8h-4.2M20 12.5A8 8 0 0 1 5.8 18l-1.8-2M4 20.2V16h4.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub static HOURGLASS: Icon = Icon {
     name: "wt-hourglass",
     view: 24.0,
