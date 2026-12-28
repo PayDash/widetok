@@ -11,7 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 rune = { workspace = true }
-rune-kit-core = { workspace = true }
 wt-core = { path = "../wt-core" }
 wt-store = { path = "../wt-store" }
 chrono = { workspace = true }

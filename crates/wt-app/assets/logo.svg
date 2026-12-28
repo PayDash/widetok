@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#15223a"/>
+      <stop offset="1" stop-color="#070c16"/>
+    </linearGradient>
+    <linearGradient id="sand" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#9bd4ff"/>
+      <stop offset="0.55" stop-color="#4d9bff"/>
+      <stop offset="1" stop-color="#2359c7"/>
+    </linearGradient>
+    <radialGradient id="bloom" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#4d9bff" stop-opacity="0.55"/>
+      <stop offset="0.6" stop-color="#4d9bff" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#4d9bff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="16" fill="url(#tile)"/>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="16" fill="none" stroke="#2c4469" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="26" fill="url(#bloom)"/>
+  <rect x="16" y="10.5" width="32" height="5.6" rx="2.8" fill="url(#sand)"/>
+  <rect x="16" y="47.9" width="32" height="5.6" rx="2.8" fill="url(#sand)"/>
+  <path d="M21.5 16.1 H42.5 C42.5 22.6 36.4 26.2 32 32 C36.4 37.8 42.5 41.4 42.5 47.9 H21.5 C21.5 41.4 27.6 37.8 32 32 C27.6 26.2 21.5 22.6 21.5 16.1 Z" fill="#dcecff" fill-opacity="0.09" stroke="#a6d4ff" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M25.4 17.4 H38.6 C38.6 21.8 34.8 24.4 32 27.1 C29.2 24.4 25.4 21.8 25.4 17.4 Z" fill="url(#sand)"/>
+  <rect x="30.9" y="27.4" width="2.2" height="12.2" rx="1.1" fill="#bfe2ff" fill-opacity="0.9"/>
+  <path d="M24 46.6 C24.8 42 28.9 40.2 32 37.6 C35.1 40.2 39.2 42 40 46.6 Z" fill="url(#sand)"/>
+  <circle cx="32" cy="31.4" r="1.15" fill="#eaf5ff"/>
+</svg>

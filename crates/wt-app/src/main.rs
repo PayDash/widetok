@@ -6,24 +6,40 @@
 // Windows Terminal console next to the window. Debug builds keep the console.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod icons;
+mod marks;
 mod theme;
 
-use chrono::{DateTime, Local, NaiveDate};
+use chrono::{DateTime, Datelike, Local, NaiveDate};
+use icons as ic;
+use marks::Marks;
 use rune::{
-    Align, AppSpec, Color, Cursor, Cx, El, ScrollSpec, TextStyle, Tx, Waker, col, el, row, text,
+    Align, AppSpec, Color, Cursor, Cx, El, Gradient, Icon, Image, LoopSpec, ScrollSpec, Shadow,
+    Spring, SurfaceFit, TextStyle, Tx, Waker, col, el, icon as svg_icon, row, text,
 };
-use rune_kit_core::{BarChart, Kit, PaletteSeed};
+use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 use theme::{Pal, ThemeId};
 use wt_core::Pricing;
-use wt_store::report::{Report, Row, SessionRow, ToolRow};
+use wt_store::report::{DayPoint, Report, Row, ToolRow};
 use wt_store::{Store, default_db_path, pricing_cache_path};
 
 const PERIODS: [u32; 3] = [7, 30, 90];
-const SIDEBAR_W: f32 = 216.0;
+const SIDEBAR_W: f32 = 232.0;
+const RAIL_W: f32 = 68.0;
+
+static FONT_FILES: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/Geist-Regular.ttf"),
+    include_bytes!("../assets/fonts/Geist-Medium.ttf"),
+    include_bytes!("../assets/fonts/Geist-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/Geist-Bold.ttf"),
+    include_bytes!("../assets/fonts/GeistMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/GeistMono-Medium.ttf"),
+    include_bytes!("../assets/fonts/GeistMono-SemiBold.ttf"),
+];
+const FONT_FAMILIES: (&str, &str) = ("Geist", "Geist Mono");
 
 // ---------------------------------------------------------------------------
 // State, worker plumbing
@@ -70,6 +86,17 @@ impl Tab {
             Tab::Sessions => "Sessions",
         }
     }
+
+    fn icon(self) -> &'static Icon {
+        match self {
+            Tab::Overview => &ic::GRID,
+            Tab::Agents => &ic::AGENTS,
+            Tab::Models => &ic::MODELS,
+            Tab::Projects => &ic::PROJECTS,
+            Tab::Tools => &ic::TOOLS,
+            Tab::Sessions => &ic::SESSIONS,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -107,9 +134,7 @@ enum Msg {
 
 #[derive(Clone, Default, Debug)]
 struct ScanInfo {
-    files_seen: usize,
     inserted: usize,
-    duration_ms: u64,
 }
 
 type WakeSlot = Arc<Mutex<Option<Waker>>>;
@@ -120,6 +145,7 @@ struct App {
     metric: Metric,
     theme: ThemeId,
     saved_theme: ThemeId,
+    sidebar_open: bool,
     report: Option<Report>,
     scan: Option<ScanInfo>,
     scanning: bool,
@@ -128,6 +154,7 @@ struct App {
     jobs: Sender<Job>,
     inbox: Receiver<Msg>,
     waker_slot: WakeSlot,
+    marks: Marks,
 }
 
 impl App {
@@ -157,6 +184,13 @@ impl App {
             }
             Err(_) => self.error = Some("Background worker is not running.".to_string()),
         }
+    }
+
+    fn toggle_theme(&mut self) {
+        self.theme = match self.theme {
+            ThemeId::Widetok => ThemeId::Noir,
+            ThemeId::Noir => ThemeId::Widetok,
+        };
     }
 
     /// Moves worker messages into the UI state. Returns true when anything changed.
@@ -201,6 +235,10 @@ impl App {
     }
 }
 
+fn noop_waker() -> Waker {
+    Arc::new(|| {})
+}
+
 fn theme_file() -> std::path::PathBuf {
     wt_store::data_dir().join("theme")
 }
@@ -243,6 +281,7 @@ fn init() -> App {
         metric: Metric::Tokens,
         theme,
         saved_theme: theme,
+        sidebar_open: true,
         report: initial_report(30),
         scan: None,
         // setup() flips this on and queues the startup scan; headless scenes stay idle.
@@ -252,7 +291,15 @@ fn init() -> App {
         jobs: job_tx,
         inbox: msg_rx,
         waker_slot,
+        marks: Marks::load(noop_waker()),
     }
+}
+
+/// Rasterized hourglass logo for the window, taskbar and Dock icon.
+fn app_icon_png() -> Option<Vec<u8>> {
+    let opts = rune::SvgRasterOptions::new(512);
+    let (w, h, rgba) = rune::svg_rgba_with_options(marks::LOGO_SVG, &opts).ok()?;
+    rune::encode_png_rgba8(w, h, &rgba).ok()
 }
 
 fn setup(s: &mut App, waker: Waker) {
@@ -308,7 +355,6 @@ fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                 }
             }
             Job::Scan { days, full } => {
-                let started = Instant::now();
                 let price = pricing.get_or_insert_with(|| {
                     Pricing::load_cache(&pricing_cache_path()).unwrap_or_else(Pricing::bundled)
                 });
@@ -320,9 +366,7 @@ fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                 match res {
                     Ok((stats, report)) => {
                         let info = ScanInfo {
-                            files_seen: stats.files_seen,
                             inserted: stats.inserted,
-                            duration_ms: started.elapsed().as_millis() as u64,
                         };
                         deliver(&out, &slot, Msg::Scanned(info));
                         deliver(&out, &slot, Msg::Loaded(Box::new(report)));
@@ -347,37 +391,6 @@ fn fmt_tokens(n: u64) -> String {
         format!("{:.1}K", n as f64 / 1e3)
     } else {
         n.to_string()
-    }
-}
-
-/// Compact token count for chart axes and readouts: 200M instead of 200.00M.
-fn fmt_tokens_axis(v: f32) -> String {
-    let n = f64::from(v.max(0.0));
-    if n < 1.0 {
-        "0".to_string()
-    } else if n >= 1e9 {
-        let x = n / 1e9;
-        if (x - x.round()).abs() < 0.05 {
-            format!("{x:.0}B")
-        } else {
-            format!("{x:.1}B")
-        }
-    } else if n >= 1e6 {
-        let x = n / 1e6;
-        if (x - x.round()).abs() < 0.05 {
-            format!("{x:.0}M")
-        } else {
-            format!("{x:.1}M")
-        }
-    } else if n >= 1e3 {
-        let x = n / 1e3;
-        if (x - x.round()).abs() < 0.05 {
-            format!("{x:.0}K")
-        } else {
-            format!("{x:.1}K")
-        }
-    } else {
-        format!("{n:.0}")
     }
 }
 
@@ -441,8 +454,62 @@ fn day_label(day: &str, period: u32) -> String {
     if period <= 7 {
         date.format("%a").to_string()
     } else {
-        date.format("%b %d").to_string()
+        date.format("%b %-d").to_string()
     }
+}
+
+fn weekday_short(day: &str) -> String {
+    NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .map(|d| d.format("%a").to_string())
+        .unwrap_or_default()
+}
+
+fn today_key() -> String {
+    Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// "Nov 29 – Dec 28, 2026", collapsing shared month or year parts.
+fn friendly_range(from: &str, to: &str) -> String {
+    let (Ok(a), Ok(b)) = (
+        NaiveDate::parse_from_str(from, "%Y-%m-%d"),
+        NaiveDate::parse_from_str(to, "%Y-%m-%d"),
+    ) else {
+        return format!("{from} – {to}");
+    };
+    if a == b {
+        return a.format("%b %-d, %Y").to_string();
+    }
+    if a.year() == b.year() {
+        if a.month() == b.month() {
+            format!(
+                "{} – {}, {}",
+                a.format("%b %-d"),
+                b.format("%-d"),
+                b.format("%Y")
+            )
+        } else {
+            format!("{} – {}", a.format("%b %-d"), b.format("%b %-d, %Y"))
+        }
+    } else {
+        format!("{} – {}", a.format("%b %-d, %Y"), b.format("%b %-d, %Y"))
+    }
+}
+
+/// Today's usage bucket and yesterday's, from the report's daily series.
+fn today_stats(r: &Report) -> (DayPoint, Option<DayPoint>) {
+    let now = Local::now();
+    let today = now.format("%Y-%m-%d").to_string();
+    let yday = (now - chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let cur = r
+        .daily
+        .iter()
+        .find(|d| d.day == today)
+        .cloned()
+        .unwrap_or_default();
+    let prev = r.daily.iter().find(|d| d.day == yday).cloned();
+    (cur, prev)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -500,6 +567,9 @@ fn agent_name(raw: &str) -> String {
         "pi" => "Pi".to_string(),
         "zcode" => "ZCode".to_string(),
         "claude-code" => "Claude Code".to_string(),
+        "gemini-cli" => "Gemini CLI".to_string(),
+        "qwen-cli" => "Qwen CLI".to_string(),
+        "kimi-cli" => "Kimi CLI".to_string(),
         other => {
             let mut chars = other.chars();
             match chars.next() {
@@ -510,24 +580,25 @@ fn agent_name(raw: &str) -> String {
     }
 }
 
-fn agent_color(agent: &str, p: &Pal) -> Color {
+fn agent_tint(agent: &str, p: &Pal) -> Color {
     match agent {
         "opencode" => p.info,
         "codex" => p.positive,
         "omp" => p.violet,
-        "claude-code" => p.warning,
-        "zcode" => p.accent,
+        "pi" => p.warning,
+        "zcode" => p.cyan,
+        "claude-code" => p.negative,
         _ => p.text_secondary,
     }
 }
 
-fn kind_color(kind: &str, p: &Pal) -> Color {
+fn kind_icon(kind: &str, p: &Pal) -> (&'static Icon, Color) {
     match kind {
-        "mcp" => p.info,
-        "skill" => p.positive,
-        "shell" => p.warning,
-        "subagent" => p.violet,
-        _ => p.text_secondary,
+        "mcp" => (&ic::PLUG, p.info),
+        "skill" => (&ic::SKILL, p.positive),
+        "shell" => (&ic::SHELL, p.warning),
+        "subagent" => (&ic::SUBAGENT, p.violet),
+        _ => (&ic::TOOL, p.text_secondary),
     }
 }
 
@@ -538,20 +609,29 @@ fn tool_display(t: &ToolRow) -> String {
     }
 }
 
+fn tail(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        s.to_string()
+    } else {
+        s.chars().skip(count - max).collect()
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Type styles and small shapes
+// Type styles and shared surfaces
 // ---------------------------------------------------------------------------
 
-fn st_section() -> TextStyle {
-    TextStyle::new(10.5, 600.0).tracking(1.1)
+fn st_eyebrow() -> TextStyle {
+    TextStyle::new(10.5, 600.0).tracking(1.3)
 }
 
 fn st_th() -> TextStyle {
-    TextStyle::new(10.5, 600.0).tracking(0.9)
+    TextStyle::new(10.0, 600.0).tracking(1.0)
 }
 
 fn st_card_title() -> TextStyle {
-    TextStyle::new(14.5, 600.0).tracking(-0.2)
+    TextStyle::new(15.0, 600.0).tracking(-0.25)
 }
 
 fn st_caption() -> TextStyle {
@@ -560,46 +640,94 @@ fn st_caption() -> TextStyle {
 
 fn st_big() -> TextStyle {
     TextStyle::new(30.0, 700.0)
-        .tracking(-0.9)
+        .tracking(-1.0)
+        .features("'tnum' 1")
+}
+
+fn st_hero() -> TextStyle {
+    TextStyle::new(46.0, 700.0)
+        .tracking(-1.8)
         .features("'tnum' 1")
 }
 
 fn st_name() -> TextStyle {
-    TextStyle::new(13.0, 500.0)
+    TextStyle::new(13.0, 500.0).tracking(-0.1)
 }
 
 fn st_num() -> TextStyle {
     TextStyle::new(12.5, 500.0).features("'tnum' 1")
 }
 
-fn st_small_num() -> TextStyle {
-    TextStyle::new(11.0, 600.0).features("'tnum' 1")
+fn st_mono(size: f32, weight: f32) -> TextStyle {
+    TextStyle::new(size, weight).mono().features("'tnum' 1")
 }
 
-fn card(p: &Pal) -> El {
+fn dark_shadow(p: &Pal) -> Shadow {
+    Shadow {
+        x: 0.0,
+        y: 12.0,
+        blur: 28.0,
+        spread: -14.0,
+        color: p.shadow,
+        inset: false,
+    }
+}
+
+fn top_sheen(p: &Pal) -> Shadow {
+    Shadow {
+        x: 0.0,
+        y: 1.0,
+        blur: 0.0,
+        spread: 0.0,
+        color: p.text.alpha(0.06),
+        inset: true,
+    }
+}
+
+fn glow_shadow(color: Color, y: f32, blur: f32, spread: f32) -> Shadow {
+    Shadow {
+        x: 0.0,
+        y,
+        blur,
+        spread,
+        color,
+        inset: false,
+    }
+}
+
+/// Glass card base: deep fill, a soft corner spotlight in `tint`, top-lit rim,
+/// resting elevation and a quiet hover rim.
+fn glass(radius: f32, tint: Color, p: &Pal) -> El {
     col()
-        .padding(18.0)
-        .gap(12.0)
-        .radius(14.0)
-        .fill(p.card)
-        .border(1.0, p.border)
+        .radius(radius)
+        .fill(p.card_lo)
+        .radial_gradient(
+            [0.0, 0.0],
+            560.0,
+            [
+                (0.0, tint.alpha(0.17)),
+                (0.4, tint.alpha(0.05)),
+                (1.0, tint.alpha(0.0)),
+            ],
+        )
+        .border_gradient(1.0, p.border_hi.alpha(0.9), p.border_soft)
+        .box_shadow(dark_shadow(p))
+        .box_shadow(top_sheen(p))
+        .motion(Spring::new(0.34, 0.2))
+        .hover_border(p.border_hi)
 }
 
-fn hline(p: &Pal) -> El {
-    el().w_full().h(1.0).fill(p.border_soft)
+fn card(key: &'static str, tint: Color, p: &Pal) -> El {
+    glass(18.0, tint, p).key(key).padding(20.0).gap(14.0)
 }
 
-fn kit_for(p: &Pal) -> Kit {
-    Kit::from_palette(PaletteSeed {
-        bg: p.card,
-        fg: p.text,
-        accent: p.primary,
-    })
+fn hairline(p: &Pal) -> El {
+    el().w_full().h(1.0).fill(p.border_soft.alpha(0.75))
 }
 
 fn section_label(label: &str, p: &Pal) -> El {
     text(label)
-        .font(st_section())
+        .font(st_eyebrow())
         .color(p.text_muted)
         .single_line()
 }
@@ -622,406 +750,591 @@ fn card_header(title: &str, subtitle: &str, p: &Pal) -> El {
         )
 }
 
-fn th(label: &str, w: Option<f32>, grow: bool, p: &Pal) -> El {
-    let mut t = text(label).font(st_th()).color(p.text_muted).single_line();
-    if let Some(w) = w {
-        t = t.w(w).align(Align::End);
-    }
-    if grow {
-        t = t.grow(1.0).min_w(0.0);
-    }
-    t
+fn empty_note(msg: &str, p: &Pal) -> El {
+    text(msg).font(st_caption()).color(p.text_secondary).wrap()
 }
 
-fn share_bar(share: f64, w: f32, h: f32, p: &Pal) -> El {
-    let frac = share.clamp(0.0, 1.0) as f32;
-    let fill_w = if frac > 0.0 {
-        (w * frac).max(2.0).min(w)
-    } else {
-        0.0
-    };
+fn pill(label: &str, color: Color) -> El {
     row()
-        .w(w)
-        .h(h)
-        .radius(h / 2.0)
-        .fill(p.track)
-        .child(el().w(fill_w).h(h).radius(h / 2.0).fill(p.bar))
-}
-
-fn chip(label: &str, color: Color, w: Option<f32>, p: &Pal) -> El {
-    let mut c = row()
         .h(20.0)
         .px(7.0)
-        .items_center()
-        .justify_center()
-        .radius(5.0)
+        .center()
+        .radius(6.0)
         .fill(color.alpha(0.14))
+        .border(1.0, color.alpha(0.22))
         .child(
             text(label)
-                .font(TextStyle::new(10.0, 600.0).tracking(0.6))
+                .font(TextStyle::new(10.5, 600.0).features("'tnum' 1"))
                 .color(color)
                 .single_line(),
-        );
-    if let Some(w) = w {
-        c = c.w(w);
-    }
-    let _ = p;
-    c
+        )
 }
 
-fn placeholder(key: &'static str, title: &str, body: impl Into<String>, p: &Pal) -> El {
-    col()
-        .key(key)
-        .w_full()
-        .min_h(320.0)
-        .items_center()
-        .justify_center()
-        .gap(10.0)
-        .padding(24.0)
-        .radius(14.0)
-        .fill(p.card)
-        .border(1.0, p.border)
-        .child(text(title).font(TextStyle::new(15.0, 600.0)).color(p.text))
-        .child(
-            text(body.into())
-                .font(TextStyle::new(12.5, 400.0))
-                .color(p.text_secondary)
-                .max_w(460.0)
-                .align(Align::Center)
-                .wrap(),
+fn icon_tile(icon: &'static Icon, tint: Color, size: f32) -> El {
+    row()
+        .size(size, size)
+        .radius(size * 0.3)
+        .center()
+        .fill(tint.alpha(0.12))
+        .linear_gradient(
+            PI,
+            [
+                (0.0, tint.alpha(0.22)),
+                (0.5, tint.alpha(0.08)),
+                (1.0, tint.alpha(0.04)),
+            ],
         )
+        .border(1.0, tint.alpha(0.28))
+        .child(svg_icon(icon, size * 0.54).color(tint))
+}
+
+fn img_el(img: &Image, size: f32) -> El {
+    el().size(size, size)
+        .pixels_fit(img.pixels(), SurfaceFit::Fit)
+        .role("img")
+}
+
+/// Rounded tile holding an agent or provider mark; falls back to the initial.
+fn mark_tile(img: Option<&Image>, label: &str, tint: Color, size: f32, p: &Pal) -> El {
+    let mut tile = row()
+        .size(size, size)
+        .radius(size * 0.3)
+        .center()
+        .fill(p.card)
+        .linear_gradient(PI, [(0.0, p.raised), (1.0, p.card_lo)])
+        .border(1.0, p.border)
+        .box_shadow(glow_shadow(tint.alpha(0.32), 4.0, 10.0, -3.0));
+    match img {
+        Some(im) => {
+            let inset = (size * 0.2).max(3.0);
+            tile = tile.child(img_el(im, size - inset * 2.0));
+        }
+        None => {
+            let initial: String = label
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .map(|c| c.to_ascii_uppercase().to_string())
+                .unwrap_or_else(|| "?".to_string());
+            tile = tile.child(
+                text(initial)
+                    .font(TextStyle::new((size * 0.42).max(10.0), 700.0))
+                    .color(tint)
+                    .single_line(),
+            );
+        }
+    }
+    tile
+}
+
+/// Horizontal meter that splits its flexible width by `share`.
+fn flex_bar(share: f64, tint: Color, p: &Pal, h: f32) -> El {
+    let s = share.clamp(0.0, 1.0) as f32;
+    let r = h / 2.0;
+    let mut track = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .h(h)
+        .radius(r)
+        .fill(p.track.alpha(0.9));
+    if s > 0.0 {
+        track = track.child(
+            el().grow(s.max(0.008))
+                .min_w(0.0)
+                .h(h)
+                .radius(r)
+                .fill(tint)
+                .linear_gradient(
+                    FRAC_PI_2,
+                    [
+                        (0.0, tint.alpha(0.6)),
+                        (0.55, tint),
+                        (1.0, p.text.alpha(0.85)),
+                    ],
+                )
+                .box_shadow(glow_shadow(tint.alpha(0.45), 0.0, 8.0, 0.0)),
+        );
+    }
+    if s < 1.0 {
+        track = track.child(el().grow((1.0 - s).max(0.001)).min_w(0.0).h(h));
+    }
+    track
+}
+
+fn vertical_bar(h: f32, top_r: f32, highlight: bool, empty: bool, p: &Pal) -> El {
+    let mut b = el()
+        .grow(1.0)
+        .min_w(0.0)
+        .h(h)
+        .corners([top_r, top_r, 1.5, 1.5]);
+    if empty {
+        b = b.fill(p.track.alpha(0.85));
+    } else if highlight {
+        b = b
+            .fill(p.primary)
+            .linear_gradient(
+                PI,
+                [
+                    (0.0, p.primary_hi),
+                    (0.35, p.primary),
+                    (1.0, p.primary_lo.alpha(0.9)),
+                ],
+            )
+            .box_shadow(glow_shadow(p.glow.alpha(0.8), 0.0, 14.0, 0.0));
+    } else {
+        b = b
+            .fill(p.bar)
+            .linear_gradient(
+                PI,
+                [
+                    (0.0, p.bar_hi.alpha(0.95)),
+                    (0.45, p.bar.alpha(0.9)),
+                    (1.0, p.bar_lo.alpha(0.75)),
+                ],
+            )
+            .hover_brightness(1.25);
+    }
+    b
+}
+
+fn logo_el(s: &App, size: f32, p: &Pal) -> El {
+    let e = el().size(size, size).radius(size * 0.26);
+    let e = match s.marks.logo() {
+        Some(img) => e.pixels_fit(img.pixels(), SurfaceFit::Fit),
+        None => e
+            .fill(p.primary)
+            .center()
+            .child(svg_icon(&ic::HOURGLASS, size * 0.6).color(p.on_primary)),
+    };
+    e.role("img")
+        .label("Widetok logo")
+        .box_shadow(glow_shadow(p.glow.alpha(0.55), 6.0, 18.0, -4.0))
 }
 
 // ---------------------------------------------------------------------------
 // Sidebar
 // ---------------------------------------------------------------------------
 
-fn brand(p: &Pal) -> El {
+fn brand(s: &App, p: &Pal, open: bool) -> El {
+    if !open {
+        return row().w_full().justify_center().child(logo_el(s, 36.0, p));
+    }
     row()
+        .w_full()
         .items_center()
-        .gap(10.0)
+        .gap(11.0)
+        .child(logo_el(s, 36.0, p))
         .child(
-            row()
-                .size(28.0, 28.0)
-                .radius(8.0)
-                .fill(p.primary)
-                .items_center()
-                .justify_center()
+            col()
+                .min_w(0.0)
+                .gap(1.0)
                 .child(
-                    text("W")
-                        .font(TextStyle::new(15.0, 700.0))
-                        .color(p.on_primary),
+                    text("Widetok")
+                        .font(TextStyle::new(17.0, 600.0).tracking(-0.35))
+                        .text_gradient(Gradient::linear(
+                            FRAC_PI_2,
+                            [(0.0, p.text), (0.55, p.text), (1.0, p.primary_hi)],
+                        ))
+                        .single_line(),
+                )
+                .child(
+                    text("USAGE LEDGER")
+                        .font(TextStyle::new(8.5, 600.0).tracking(1.6))
+                        .color(p.text_muted)
+                        .single_line(),
                 ),
-        )
-        .child(
-            text("Widetok")
-                .font(TextStyle::new(15.5, 600.0).tracking(-0.2))
-                .color(p.text),
         )
 }
 
-fn nav_item(tab: Tab, active: bool, p: &Pal) -> El {
-    let dot = el().size(6.0, 6.0).radius(3.0).fill(if active {
-        p.accent
-    } else {
-        p.text_muted.alpha(0.55)
-    });
-    row()
+fn nav_item(tab: Tab, active: bool, open: bool, p: &Pal) -> El {
+    let mut item = row()
         .key(format!("nav-{}", tab.key()))
         .role("button")
         .label(tab.title())
-        .w_full()
-        .h(36.0)
-        .px(10.0)
-        .gap(10.0)
-        .items_center()
-        .radius(9.0)
-        .fill(if active {
-            p.accent_soft
-        } else {
-            Color::TRANSPARENT
-        })
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut App, _: &mut Tx| s.tab = tab)
-        .child(dot)
-        .child(
-            text(tab.title())
-                .font(TextStyle::new(13.0, if active { 600.0 } else { 400.0 }))
-                .color(if active { p.text } else { p.text_secondary }),
-        )
-}
-
-fn period_picker(current: u32, p: &Pal) -> El {
-    let mut seg = row()
-        .w_full()
-        .padding(3.0)
-        .gap(2.0)
-        .radius(10.0)
-        .fill(p.bg)
-        .border(1.0, p.border_soft);
-    for days in PERIODS {
-        let active = days == current;
-        seg = seg.child(
-            row()
-                .key(format!("period-{days}"))
-                .role("button")
-                .label(format!("{days} days"))
-                .grow(1.0)
-                .h(28.0)
-                .items_center()
-                .justify_center()
-                .radius(7.0)
-                .fill(if active {
-                    p.primary
-                } else {
-                    Color::TRANSPARENT
-                })
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut App, _: &mut Tx| s.set_period(days))
-                .child(
-                    text(format!("{days}d"))
-                        .font(TextStyle::new(12.0, if active { 600.0 } else { 500.0 }))
-                        .color(if active {
-                            p.on_primary
-                        } else {
-                            p.text_secondary
-                        }),
-                ),
-        );
+        .on_press(move |s: &mut App, _: &mut Tx| s.tab = tab);
+    if open {
+        item = item
+            .w_full()
+            .h(38.0)
+            .px(10.0)
+            .gap(11.0)
+            .items_center()
+            .radius(11.0);
+    } else {
+        item = item.size(42.0, 42.0).center().radius(12.0);
     }
-    seg
+    let glyph = svg_icon(tab.icon(), if open { 17.0 } else { 18.0 }).color(if active {
+        p.primary_hi
+    } else {
+        p.text_muted
+    });
+    if active {
+        item = item
+            .fill(p.accent_soft)
+            .linear_gradient(
+                FRAC_PI_2,
+                [
+                    (0.0, p.primary.alpha(0.24)),
+                    (0.55, p.primary.alpha(0.05)),
+                    (1.0, p.primary.alpha(0.0)),
+                ],
+            )
+            .border(1.0, p.primary.alpha(0.34))
+            .box_shadow(glow_shadow(p.glow.alpha(0.55), 6.0, 16.0, -8.0))
+            .child(glyph);
+        if open {
+            item = item.child(
+                text(tab.title())
+                    .font(TextStyle::new(13.0, 600.0))
+                    .color(p.text)
+                    .single_line(),
+            );
+        }
+    } else {
+        item = item
+            .fill(Color::TRANSPARENT)
+            .border(1.0, Color::TRANSPARENT)
+            .hover_fill(p.card.alpha(0.9))
+            .hover_border(p.border_soft)
+            .press_fill(p.raised)
+            .press_scale(0.97)
+            .child(glyph);
+        if open {
+            item = item.child(
+                text(tab.title())
+                    .font(TextStyle::new(13.0, 500.0))
+                    .color(p.text_secondary)
+                    .single_line(),
+            );
+        }
+    }
+    item
 }
 
 fn theme_card(id: ThemeId, current: ThemeId, p: &Pal) -> El {
     let active = id == current;
     let sw = id.pal();
-    row()
+    let preview = row()
+        .w_full()
+        .h(44.0)
+        .radius(9.0)
+        .fill(sw.bg)
+        .border(1.0, sw.border)
+        .items_center()
+        .px(8.0)
+        .gap(7.0)
+        .child(
+            el().size(11.0, 11.0)
+                .radius(5.5)
+                .fill(sw.primary)
+                .box_shadow(glow_shadow(sw.glow.alpha(0.7), 0.0, 8.0, 0.0)),
+        )
+        .child(
+            col()
+                .gap(4.0)
+                .min_w(0.0)
+                .child(el().w(34.0).h(3.5).radius(1.75).fill(sw.text.alpha(0.88)))
+                .child(
+                    el().w(22.0)
+                        .h(3.5)
+                        .radius(1.75)
+                        .fill(sw.text_muted.alpha(0.75)),
+                ),
+        );
+    let mut c = col()
         .key(format!("theme-{}", id.as_str()))
         .role("button")
         .label(format!("{} theme", id.name()))
-        .w_full()
-        .h(36.0)
-        .px(9.0)
-        .gap(9.0)
-        .items_center()
-        .radius(9.0)
-        .fill(if active { p.accent_soft } else { p.card })
-        .border(1.0, if active { p.border } else { p.border_soft })
+        .grow(1.0)
+        .min_w(0.0)
+        .padding(7.0)
+        .gap(7.0)
+        .radius(12.0)
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut App, _: &mut Tx| s.theme = id)
-        .child(
-            row()
-                .gap(3.0)
-                .child(el().size(11.0, 11.0).radius(3.0).fill(sw.bg).border(
-                    1.0,
-                    if id == ThemeId::Noir {
-                        Color::srgb(0x3a3a3a)
-                    } else {
-                        Color::srgb(0x3a4a63)
-                    },
-                ))
-                .child(el().size(11.0, 11.0).radius(3.0).fill(sw.card))
-                .child(el().size(11.0, 11.0).radius(3.0).fill(sw.primary)),
-        )
-        .child(
-            text(id.name())
-                .font(TextStyle::new(12.5, if active { 600.0 } else { 500.0 }))
-                .color(if active { p.text } else { p.text_secondary })
-                .grow(1.0)
-                .min_w(0.0)
-                .single_line(),
-        )
-        .child(el().size(6.0, 6.0).radius(3.0).fill(if active {
-            p.primary
-        } else {
-            p.text_muted.alpha(0.45)
-        }))
-}
-
-fn sidebar_footer(s: &App, p: &Pal) -> El {
-    let (dot, title, detail) = if let Some(err) = &s.error {
-        (p.negative, "Store error".to_string(), tail(err, 28))
-    } else if s.scanning {
-        (
-            p.warning,
-            "Scanning agent logs…".to_string(),
-            match &s.scan {
-                Some(i) => format!("last scan {} files", i.files_seen),
-                None => "reading local sources".to_string(),
-            },
-        )
-    } else if s.loading {
-        (
-            p.warning,
-            "Refreshing report…".to_string(),
-            format!("{} day window", s.period),
-        )
+        .on_press(move |s: &mut App, _: &mut Tx| s.theme = id);
+    if active {
+        c = c
+            .fill(p.accent_soft)
+            .border(1.0, p.primary.alpha(0.6))
+            .box_shadow(glow_shadow(p.glow.alpha(0.5), 6.0, 18.0, -6.0));
     } else {
-        (
-            p.positive,
-            "Local store up to date".to_string(),
-            match &s.scan {
-                Some(i) => format!(
-                    "{} files · {} new · {} ms",
-                    i.files_seen, i.inserted, i.duration_ms
-                ),
-                None => "local store ready".to_string(),
-            },
-        )
-    };
-    col().w_full().gap(10.0).child(hline(p)).child(
-        row()
-            .w_full()
-            .gap(9.0)
-            .items_start()
-            .child(el().size(6.0, 6.0).radius(3.0).fill(dot).mt(4.0))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .child(
-                        text(title)
-                            .font(TextStyle::new(11.5, 500.0))
-                            .color(p.text_secondary)
-                            .truncate(),
-                    )
-                    .child(
-                        text(detail)
-                            .font(TextStyle::new(11.0, 400.0))
-                            .color(p.text_muted)
-                            .truncate(),
-                    ),
-            ),
-    )
-}
-
-fn tail(s: &str, max: usize) -> String {
-    let count = s.chars().count();
-    if count <= max {
-        s.to_string()
-    } else {
-        s.chars().skip(count - max).collect()
+        c = c
+            .fill(p.card.alpha(0.7))
+            .border(1.0, p.border_soft)
+            .hover_fill(p.raised)
+            .hover_border(p.border_hi)
+            .press_scale(0.97);
     }
+    let mut name_row = row().w_full().items_center().gap(5.0).px(2.0).child(
+        text(id.name())
+            .font(TextStyle::new(12.0, if active { 600.0 } else { 500.0 }))
+            .color(if active { p.text } else { p.text_secondary })
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    );
+    if active {
+        name_row = name_row.child(
+            row()
+                .size(14.0, 14.0)
+                .radius(7.0)
+                .center()
+                .fill(p.primary)
+                .child(svg_icon(&ic::CHECK, 9.0).color(p.on_primary)),
+        );
+    }
+    c.child(preview).child(name_row)
+}
+
+fn theme_cycle_button(p: &Pal) -> El {
+    row()
+        .key("theme-cycle")
+        .role("button")
+        .label("Switch theme")
+        .size(42.0, 42.0)
+        .center()
+        .radius(12.0)
+        .fill(p.card)
+        .border(1.0, p.border_soft)
+        .cursor(Cursor::Pointer)
+        .hover_fill(p.raised)
+        .hover_border(p.border_hi)
+        .press_scale(0.95)
+        .on_press(|s: &mut App, _: &mut Tx| s.toggle_theme())
+        .child(svg_icon(&ic::PALETTE, 18.0).color(p.text_secondary))
 }
 
 fn sidebar_el(s: &App, p: &Pal) -> El {
-    let mut nav = col().w_full().gap(3.0);
-    for tab in Tab::ALL {
-        nav = nav.child(nav_item(tab, s.tab == tab, p));
-    }
-    col()
-        .w(SIDEBAR_W)
+    let open = s.sidebar_open;
+    let width = if open { SIDEBAR_W } else { RAIL_W };
+    let pad = if open { 16.0 } else { 12.0 };
+    let mut bar = col()
+        .w(width)
         .h_full()
-        .padding(18.0)
+        .padding(pad)
         .gap(0.0)
         .fill(p.surface)
-        .child(brand(p))
-        .child(el().h(24.0))
-        .child(section_label("WORKSPACE", p))
-        .child(el().h(8.0))
-        .child(nav)
-        .child(el().grow(1.0))
-        .child(section_label("PERIOD", p))
-        .child(el().h(8.0))
-        .child(period_picker(s.period, p))
-        .child(el().h(20.0))
-        .child(section_label("THEME", p))
-        .child(el().h(8.0))
-        .child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(theme_card(ThemeId::Widetok, s.theme, p))
-                .child(theme_card(ThemeId::Noir, s.theme, p)),
-        )
-        .child(el().h(18.0))
-        .child(sidebar_footer(s, p))
+        .linear_gradient(
+            PI,
+            [(0.0, p.bg_soft.alpha(0.9)), (0.4, p.surface), (1.0, p.bg)],
+        );
+    if !open {
+        bar = bar.items_center();
+    }
+    bar = bar.child(brand(s, p, open));
+    if open {
+        bar = bar
+            .child(el().h(26.0))
+            .child(row().w_full().px(10.0).child(section_label("WORKSPACE", p)))
+            .child(el().h(9.0));
+    } else {
+        bar = bar.child(el().h(22.0));
+    }
+    let mut nav = col().w_full().gap(4.0);
+    if !open {
+        nav = nav.items_center();
+    }
+    for tab in Tab::ALL {
+        nav = nav.child(nav_item(tab, s.tab == tab, open, p));
+    }
+    bar = bar.child(nav).child(el().grow(1.0));
+    if open {
+        bar = bar
+            .child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .child(section_label("APPEARANCE", p)),
+            )
+            .child(el().h(9.0))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(theme_card(ThemeId::Widetok, s.theme, p))
+                    .child(theme_card(ThemeId::Noir, s.theme, p)),
+            );
+    } else {
+        bar = bar.child(theme_cycle_button(p));
+    }
+    bar
 }
 
 // ---------------------------------------------------------------------------
 // Top bar
 // ---------------------------------------------------------------------------
 
+fn sidebar_toggle(open: bool, p: &Pal) -> El {
+    row()
+        .key("sidebar-toggle")
+        .role("button")
+        .label("Toggle sidebar")
+        .size(34.0, 34.0)
+        .center()
+        .radius(10.0)
+        .fill(Color::TRANSPARENT)
+        .border(1.0, Color::TRANSPARENT)
+        .cursor(Cursor::Pointer)
+        .hover_fill(p.card)
+        .hover_border(p.border_soft)
+        .press_fill(p.raised)
+        .press_scale(0.94)
+        .on_press(|s: &mut App, _: &mut Tx| s.sidebar_open = !s.sidebar_open)
+        .child(svg_icon(&ic::PANEL, 18.0).color(if open { p.text_secondary } else { p.primary_hi }))
+}
+
+fn period_picker(current: u32, p: &Pal) -> El {
+    let mut seg = row()
+        .padding(3.0)
+        .gap(2.0)
+        .radius(12.0)
+        .fill(p.card_lo.alpha(0.85))
+        .border(1.0, p.border_soft)
+        .box_shadow(glow_shadow(p.shadow.alpha(0.6), 2.0, 8.0, -2.0));
+    for days in PERIODS {
+        let active = days == current;
+        let mut b = row()
+            .key(format!("period-{days}"))
+            .role("button")
+            .label(format!("{days} days"))
+            .h(30.0)
+            .px(12.0)
+            .center()
+            .radius(9.0)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut App, _: &mut Tx| s.set_period(days));
+        if active {
+            b = b
+                .fill(p.primary)
+                .linear_gradient(
+                    PI,
+                    [(0.0, p.primary_hi), (0.45, p.primary), (1.0, p.primary_lo)],
+                )
+                .box_shadow(glow_shadow(p.glow.alpha(0.6), 4.0, 14.0, -4.0))
+                .child(
+                    text(format!("{days}d"))
+                        .font(TextStyle::new(12.0, 700.0).features("'tnum' 1"))
+                        .color(p.on_primary)
+                        .single_line(),
+                );
+        } else {
+            b = b.hover_fill(p.card).press_scale(0.96).child(
+                text(format!("{days}d"))
+                    .font(TextStyle::new(12.0, 500.0).features("'tnum' 1"))
+                    .color(p.text_secondary)
+                    .single_line(),
+            );
+        }
+        seg = seg.child(b);
+    }
+    seg
+}
+
 fn scan_button(s: &App, p: &Pal) -> El {
     let busy = s.scanning;
-    row()
+    let b = row()
         .key("scan-now")
         .role("button")
         .label("Scan now")
-        .h(34.0)
-        .px(13.0)
-        .gap(7.0)
+        .h(36.0)
+        .px(14.0)
+        .gap(8.0)
         .items_center()
-        .radius(9.0)
-        .fill(if busy { p.raised } else { p.primary })
+        .radius(11.0)
         .cursor(Cursor::Pointer)
-        .on_press(|s: &mut App, _: &mut Tx| s.start_scan(false))
-        .child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(if busy { p.warning } else { p.on_primary }),
-        )
-        .child(
-            text(if busy { "Scanning" } else { "Scan now" })
-                .font(TextStyle::new(12.5, 600.0))
-                .color(if busy { p.text_secondary } else { p.on_primary }),
-        )
+        .on_press(|s: &mut App, _: &mut Tx| s.start_scan(false));
+    if busy {
+        b.fill(p.raised)
+            .border(1.0, p.border)
+            .child(
+                svg_icon(&ic::SCAN, 15.0)
+                    .color(p.warning)
+                    .looping(LoopSpec::rotation(1.1).essential(true)),
+            )
+            .child(
+                text("Scanning")
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(p.text_secondary)
+                    .single_line(),
+            )
+    } else {
+        b.fill(p.primary)
+            .linear_gradient(
+                PI,
+                [(0.0, p.primary_hi), (0.45, p.primary), (1.0, p.primary_lo)],
+            )
+            .border(1.0, p.primary_hi.alpha(0.45))
+            .box_shadow(glow_shadow(p.glow.alpha(0.65), 6.0, 20.0, -4.0))
+            .hover_brightness(1.08)
+            .hover_scale(1.02)
+            .press_scale(0.96)
+            .child(svg_icon(&ic::SCAN, 15.0).color(p.on_primary))
+            .child(
+                text("Scan now")
+                    .font(TextStyle::new(12.5, 700.0))
+                    .color(p.on_primary)
+                    .single_line(),
+            )
+    }
 }
 
 fn topbar_el(s: &App, p: &Pal) -> El {
-    let current = s
-        .report
-        .as_ref()
-        .filter(|r| r.days == s.period)
-        .map(|r| {
-            format!(
-                "{} – {} · {} days · {} calls",
-                r.from_day,
-                r.to_day,
-                r.days,
-                fmt_int(r.totals.calls)
-            )
-        })
-        .unwrap_or_else(|| format!("Last {} days · waiting for local report", s.period));
+    let current = s.report.as_ref().filter(|r| r.days == s.period);
+    let caption = match current {
+        Some(r) => friendly_range(&r.from_day, &r.to_day),
+        None => format!("Last {} days", s.period),
+    };
+    let updated = match current {
+        Some(r) => format!("Updated {}", fmt_clock(r.generated_at_ms)),
+        None => String::new(),
+    };
+    let mut right = row().gap(12.0).items_center();
+    if let Some(info) = &s.scan
+        && info.inserted > 0
+    {
+        right = right.child(pill(&format!("+{} new", info.inserted), p.positive));
+    }
     row()
         .w_full()
-        .h(68.0)
-        .px(26.0)
-        .gap(16.0)
+        .h(74.0)
+        .px(24.0)
+        .gap(14.0)
         .items_center()
         .justify_between()
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(
-                    text(s.tab.title())
-                        .font(TextStyle::new(19.0, 600.0).tracking(-0.3))
-                        .color(p.text),
-                )
-                .child(
-                    text(current)
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(p.text_secondary)
-                        .truncate(),
-                ),
-        )
         .child(
             row()
                 .gap(12.0)
                 .items_center()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(sidebar_toggle(s.sidebar_open, p))
                 .child(
-                    text(match &s.report {
-                        Some(r) if r.days == s.period => {
-                            format!("Updated {}", fmt_clock(r.generated_at_ms))
-                        }
-                        _ => String::new(),
-                    })
-                    .font(TextStyle::new(11.5, 400.0))
-                    .color(p.text_muted),
+                    col()
+                        .gap(2.0)
+                        .min_w(0.0)
+                        .child(
+                            text(s.tab.title())
+                                .font(TextStyle::new(20.0, 600.0).tracking(-0.45))
+                                .color(p.text)
+                                .single_line(),
+                        )
+                        .child(
+                            text(caption)
+                                .font(TextStyle::new(12.0, 400.0))
+                                .color(p.text_secondary)
+                                .single_line(),
+                        ),
+                ),
+        )
+        .child(
+            right
+                .child(
+                    text(updated)
+                        .font(TextStyle::new(11.0, 450.0))
+                        .color(p.text_muted)
+                        .single_line(),
                 )
+                .child(period_picker(s.period, p))
                 .child(scan_button(s, p)),
         )
 }
@@ -1030,56 +1343,325 @@ fn topbar_el(s: &App, p: &Pal) -> El {
 // Overview
 // ---------------------------------------------------------------------------
 
-fn stat_card(
-    key: &'static str,
-    label: &str,
-    value: &str,
-    chip_text: &str,
-    chip_color: Color,
-    hint: &str,
-    p: &Pal,
-) -> El {
-    col()
-        .key(key)
+#[derive(Clone)]
+struct Entry {
+    name: String,
+    mark_id: &'static str,
+    tint: Color,
+    tokens: u64,
+    cost_micros: i64,
+    calls: u64,
+    share: f64,
+}
+
+fn entries_agents(r: &Report, p: &Pal) -> Vec<Entry> {
+    r.agents
+        .iter()
+        .map(|a| Entry {
+            name: agent_name(&a.name),
+            mark_id: marks::agent_mark(&a.name),
+            tint: agent_tint(&a.name, p),
+            tokens: a.tokens,
+            cost_micros: a.cost_micros,
+            calls: a.calls,
+            share: a.share,
+        })
+        .collect()
+}
+
+fn entries_models(r: &Report, p: &Pal) -> Vec<Entry> {
+    r.models
+        .iter()
+        .map(|a| Entry {
+            name: a.name.clone(),
+            mark_id: marks::model_mark(&a.name),
+            tint: p.primary,
+            tokens: a.tokens,
+            cost_micros: a.cost_micros,
+            calls: a.calls,
+            share: a.share,
+        })
+        .collect()
+}
+
+fn entries_projects(r: &Report, p: &Pal) -> Vec<Entry> {
+    r.projects
+        .iter()
+        .map(|a| Entry {
+            name: if a.name.is_empty() || a.name == "no project" {
+                "No project".to_string()
+            } else {
+                a.name.clone()
+            },
+            mark_id: "",
+            tint: p.cyan,
+            tokens: a.tokens,
+            cost_micros: a.cost_micros,
+            calls: a.calls,
+            share: a.share,
+        })
+        .collect()
+}
+
+fn today_hero(r: &Report, p: &Pal) -> El {
+    let today_name = today_key();
+    let (today, yday) = today_stats(r);
+    let prev_tokens = yday.as_ref().map(|y| y.tokens as f64).unwrap_or(0.0);
+    let (dt, dc) = delta_chip(delta(today.tokens as f64, prev_tokens), false, p);
+
+    let left = col()
         .grow(1.0)
         .min_w(0.0)
-        .padding(18.0)
-        .gap(10.0)
-        .radius(14.0)
-        .fill(p.card)
-        .border(1.0, p.border)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(text(label).font(st_section()).color(p.text_secondary))
-                .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent)),
-        )
-        .child(text(value).font(st_big()).color(p.text).single_line())
+        .gap(9.0)
         .child(
             row()
                 .items_center()
                 .gap(8.0)
                 .child(
-                    row()
-                        .px(7.0)
-                        .py(2.0)
-                        .radius(6.0)
-                        .fill(chip_color.alpha(0.14))
-                        .child(
-                            text(chip_text)
-                                .font(st_small_num())
-                                .color(chip_color)
-                                .single_line(),
-                        ),
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(p.positive)
+                        .box_shadow(glow_shadow(p.positive.alpha(0.8), 0.0, 8.0, 1.0))
+                        .looping(LoopSpec::opacity(2.4, 0.0, 0.35, 1.0)),
                 )
+                .child(section_label("TOKENS USED TODAY", p))
                 .child(
-                    text(hint)
-                        .font(st_caption())
+                    text(format!("· {}", Local::now().format("%A, %b %-d")))
+                        .font(TextStyle::new(11.0, 400.0))
                         .color(p.text_muted)
                         .single_line(),
                 ),
+        )
+        .child(
+            row()
+                .items_end()
+                .gap(10.0)
+                .child(
+                    text(fmt_tokens(today.tokens))
+                        .font(st_hero())
+                        .text_gradient(Gradient::linear(
+                            PI,
+                            [(0.0, p.text), (0.55, p.text), (1.0, p.primary_hi)],
+                        ))
+                        .single_line(),
+                )
+                .child(
+                    text("tokens")
+                        .font(TextStyle::new(13.0, 500.0))
+                        .color(p.text_secondary)
+                        .mb(8.0)
+                        .single_line(),
+                )
+                .child(
+                    row()
+                        .h(24.0)
+                        .px(8.0)
+                        .center()
+                        .radius(7.0)
+                        .fill(p.bg.alpha(0.55))
+                        .border(1.0, p.border_soft)
+                        .mb(7.0)
+                        .child(
+                            text(fmt_int(today.tokens))
+                                .font(st_mono(11.0, 500.0))
+                                .color(p.text_secondary)
+                                .single_line(),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(pill(&dt, dc))
+                .child(
+                    text("vs yesterday")
+                        .font(st_caption())
+                        .color(p.text_muted)
+                        .single_line(),
+                )
+                .child(
+                    el().size(3.0, 3.0)
+                        .radius(1.5)
+                        .fill(p.text_muted.alpha(0.6)),
+                )
+                .child(
+                    text(format!("{} today", fmt_usd(today.cost_micros)))
+                        .font(TextStyle::new(12.5, 600.0).features("'tnum' 1"))
+                        .color(p.text)
+                        .single_line(),
+                )
+                .child(
+                    el().size(3.0, 3.0)
+                        .radius(1.5)
+                        .fill(p.text_muted.alpha(0.6)),
+                )
+                .child(
+                    text(format!("{} calls", fmt_int(today.calls)))
+                        .font(TextStyle::new(12.5, 500.0).features("'tnum' 1"))
+                        .color(p.text_secondary)
+                        .single_line(),
+                ),
+        );
+
+    let tail: Vec<&DayPoint> = r
+        .daily
+        .iter()
+        .rev()
+        .take(7)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let max = tail.iter().map(|d| d.tokens).max().unwrap_or(0) as f32;
+    let mut bars = row().w_full().h(62.0).gap(5.0).items_end();
+    for d in &tail {
+        let is_today = d.day == today_name;
+        let frac = if max > 0.0 {
+            (d.tokens as f32 / max).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let h = if d.tokens > 0 { 7.0 + frac * 49.0 } else { 4.0 };
+        let bar = if d.tokens == 0 {
+            el().grow(1.0)
+                .min_w(0.0)
+                .h(h)
+                .corners([5.0, 5.0, 2.0, 2.0])
+                .fill(p.track.alpha(0.85))
+        } else if is_today {
+            el().grow(1.0)
+                .min_w(0.0)
+                .h(h)
+                .corners([5.0, 5.0, 2.0, 2.0])
+                .fill(p.primary)
+                .linear_gradient(
+                    PI,
+                    [(0.0, p.primary_hi), (0.5, p.primary), (1.0, p.primary_lo)],
+                )
+                .box_shadow(glow_shadow(p.glow.alpha(0.75), 0.0, 12.0, 0.0))
+        } else {
+            el().grow(1.0)
+                .min_w(0.0)
+                .h(h)
+                .corners([5.0, 5.0, 2.0, 2.0])
+                .fill(p.track)
+                .linear_gradient(
+                    PI,
+                    [(0.0, p.primary.alpha(0.8)), (1.0, p.primary.alpha(0.18))],
+                )
+        };
+        bars = bars.child(bar);
+    }
+    let mut labels = row().w_full().gap(5.0);
+    for d in &tail {
+        let is_today = d.day == today_name;
+        labels = labels.child(
+            row().grow(1.0).min_w(0.0).justify_center().child(
+                text(weekday_short(&d.day))
+                    .font(TextStyle::new(9.5, if is_today { 600.0 } else { 500.0 }).tracking(0.3))
+                    .color(if is_today { p.primary_hi } else { p.text_muted })
+                    .single_line(),
+            ),
+        );
+    }
+    let days_total: u64 = tail.iter().map(|d| d.tokens).sum();
+    let right = col()
+        .w(236.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(section_label("LAST 7 DAYS", p))
+                .child(
+                    text(fmt_tokens(days_total))
+                        .font(st_mono(10.5, 500.0))
+                        .color(p.text_secondary)
+                        .single_line(),
+                ),
+        )
+        .child(bars)
+        .child(labels);
+
+    glass(20.0, p.primary, p)
+        .key("stat-today")
+        .w_full()
+        .padding(24.0)
+        .gap(0.0)
+        .radial_gradient(
+            [0.16, 0.3],
+            [640.0, 300.0],
+            [
+                (0.0, p.primary.alpha(0.30)),
+                (0.42, p.primary.alpha(0.09)),
+                (1.0, p.primary.alpha(0.0)),
+            ],
+        )
+        .border_gradient(1.0, p.primary_hi.alpha(0.55), p.border_soft)
+        .box_shadow(glow_shadow(p.glow.alpha(0.42), 12.0, 46.0, -12.0))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(24.0)
+                .child(left)
+                .child(right),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stat_tile(
+    key: &'static str,
+    label: &str,
+    value: &str,
+    chip: &str,
+    chip_color: Color,
+    hint: &str,
+    icon: &'static Icon,
+    tint: Color,
+    p: &Pal,
+) -> El {
+    glass(16.0, tint, p)
+        .key(key)
+        .grow(1.0)
+        .min_w(0.0)
+        .padding(16.0)
+        .gap(9.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(icon_tile(icon, tint, 24.0))
+                        .child(
+                            text(label)
+                                .font(st_eyebrow())
+                                .color(p.text_secondary)
+                                .single_line(),
+                        ),
+                )
+                .child(pill(chip, chip_color)),
+        )
+        .child(
+            text(value)
+                .font(st_big())
+                .text_gradient(Gradient::linear(
+                    PI,
+                    [(0.0, p.text), (0.6, p.text), (1.0, tint.alpha(0.9))],
+                ))
+                .single_line(),
+        )
+        .child(
+            text(hint)
+                .font(st_caption())
+                .color(p.text_muted)
+                .single_line(),
         )
 }
 
@@ -1104,40 +1686,48 @@ fn stat_row(r: &Report, p: &Pal) -> El {
         .w_full()
         .gap(14.0)
         .items_stretch()
-        .child(stat_card(
+        .child(stat_tile(
             "stat-tokens",
             "TOKENS",
             &fmt_tokens(t.tokens),
             &tok_t,
             tok_c,
             &hint,
+            &ic::TOKENS,
+            p.primary,
             p,
         ))
-        .child(stat_card(
+        .child(stat_tile(
             "stat-cost",
             "COST",
             &fmt_usd(t.cost_micros),
             &cost_t,
             cost_c,
             &hint,
+            &ic::COST,
+            p.violet,
             p,
         ))
-        .child(stat_card(
+        .child(stat_tile(
             "stat-calls",
             "API CALLS",
             &fmt_int(t.calls),
             &call_t,
             call_c,
             &hint,
+            &ic::CALLS,
+            p.cyan,
             p,
         ))
-        .child(stat_card(
+        .child(stat_tile(
             "stat-days",
             "ACTIVE DAYS",
             &format!("{}", t.active_days),
             &format!("{active_pct}%"),
-            p.info,
+            p.positive,
             &format!("of {days} days"),
+            &ic::DAYS,
+            p.positive,
             p,
         ))
 }
@@ -1146,77 +1736,126 @@ fn metric_toggle(cur: Metric, p: &Pal) -> El {
     let mut seg = row()
         .padding(3.0)
         .gap(2.0)
-        .radius(9.0)
-        .fill(p.bg)
+        .radius(10.0)
+        .fill(p.bg.alpha(0.65))
         .border(1.0, p.border_soft);
     for m in [Metric::Tokens, Metric::Cost] {
         let active = m == cur;
-        seg = seg.child(
-            row()
-                .key(m.key())
-                .role("button")
-                .label(m.label())
-                .px(11.0)
-                .h(24.0)
-                .items_center()
-                .justify_center()
-                .radius(6.0)
-                .fill(if active {
-                    p.accent_soft
-                } else {
-                    Color::TRANSPARENT
-                })
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut App, _: &mut Tx| s.metric = m)
-                .child(
-                    text(m.label())
-                        .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
-                        .color(if active { p.text } else { p.text_secondary }),
-                ),
-        );
+        let label = text(m.label())
+            .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
+            .color(if active { p.text } else { p.text_secondary })
+            .single_line();
+        let mut b = row()
+            .key(m.key())
+            .role("button")
+            .label(m.label())
+            .h(26.0)
+            .px(11.0)
+            .center()
+            .radius(8.0)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut App, _: &mut Tx| s.metric = m)
+            .child(label);
+        if active {
+            b = b
+                .fill(p.card)
+                .linear_gradient(PI, [(0.0, p.raised), (1.0, p.card)])
+                .border(1.0, p.border_hi.alpha(0.8));
+        } else {
+            b = b
+                .fill(Color::TRANSPARENT)
+                .hover_fill(p.card.alpha(0.6))
+                .press_scale(0.96);
+        }
+        seg = seg.child(b);
     }
     seg
 }
 
 fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
     let metric = s.metric;
-    let bars: Vec<(String, f32)> = r
+    let today = today_key();
+    let vals: Vec<f32> = r
         .daily
         .iter()
-        .map(|d| {
-            let label = day_label(&d.day, r.days);
-            let v = match metric {
-                Metric::Tokens => d.tokens as f32,
-                Metric::Cost => d.cost_micros as f32 / 1e6,
-            };
-            (label, v)
+        .map(|d| match metric {
+            Metric::Tokens => d.tokens as f32,
+            Metric::Cost => d.cost_micros as f32 / 1e6,
         })
         .collect();
-    let fmt: fn(f32) -> String = match metric {
-        Metric::Tokens => fmt_tokens_axis,
-        Metric::Cost => |v| fmt_usd((v.max(0.0) as f64 * 1e6).round() as i64),
+    let max = vals.iter().cloned().fold(0.0f32, f32::max);
+    let n = vals.len();
+    let (bar_gap, top_r) = match n {
+        0..=7 => (10.0, 6.0),
+        8..=30 => (3.0, 4.0),
+        _ => (1.5, 2.5),
     };
-    let kit = kit_for(p);
-    let chart = BarChart::new("chart-daily")
-        .label(match metric {
-            Metric::Tokens => "Tokens per day",
-            Metric::Cost => "Cost per day in USD",
-        })
-        .bars(bars)
-        .height(222.0)
-        .color(p.bar)
-        .format(fmt)
-        .build(&kit);
-    card(p)
-        .key("daily-card")
-        .gap(8.0)
-        .grow(2.0)
+    let mut bars = row()
+        .w_full()
+        .h(184.0)
+        .gap(bar_gap)
+        .items_end()
+        .radial_gradient(
+            [0.5, 1.08],
+            [460.0, 190.0],
+            [
+                (0.0, p.primary.alpha(0.18)),
+                (0.5, p.primary.alpha(0.05)),
+                (1.0, p.primary.alpha(0.0)),
+            ],
+        );
+    for (i, v) in vals.iter().enumerate() {
+        let is_today = r.daily.get(i).map(|d| d.day == today).unwrap_or(false);
+        let frac = if max > 0.0 {
+            (v / max).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let h = if *v > 0.0 { 8.0 + frac * 168.0 } else { 3.0 };
+        let bar = vertical_bar(h, top_r, is_today, *v <= 0.0, p);
+        bars = bars.child(
+            row()
+                .key(format!("dbar-{i}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .h(184.0)
+                .items_end()
+                .child(bar),
+        );
+    }
+
+    // Sparse axis labels: every day for a week, ~6 evenly spaced dates otherwise.
+    let picks: Vec<usize> = if n <= 7 {
+        (0..n).collect()
+    } else {
+        let k = 5usize;
+        let mut picks: Vec<usize> = (0..=k).map(|j| ((n - 1) * j + k / 2) / k).collect();
+        picks.sort_unstable();
+        picks.dedup();
+        picks
+    };
+    let mut axis = row().w_full().justify_between();
+    for i in picks {
+        if let Some(d) = r.daily.get(i) {
+            let is_today = d.day == today;
+            axis = axis.child(
+                text(day_label(&d.day, r.days))
+                    .font(TextStyle::new(9.5, if is_today { 600.0 } else { 500.0 }).tracking(0.2))
+                    .color(if is_today { p.primary_hi } else { p.text_muted })
+                    .single_line(),
+            );
+        }
+    }
+
+    card("daily-card", p.primary, p)
+        .grow(1.9)
         .min_w(0.0)
+        .gap(12.0)
         .child(
             row()
                 .w_full()
                 .gap(12.0)
-                .items_center()
+                .items_start()
                 .justify_between()
                 .child(card_header(
                     "Daily usage",
@@ -1228,351 +1867,465 @@ fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
                 ))
                 .child(metric_toggle(metric, p)),
         )
-        .child(chart)
+        .child(
+            col()
+                .key("chart-daily")
+                .w_full()
+                .gap(8.0)
+                .child(bars)
+                .child(hairline(p))
+                .child(axis),
+        )
 }
 
-fn agent_split_card(r: &Report, p: &Pal) -> El {
-    let kit = kit_for(p);
-    let mut c = card(p)
-        .key("agents-card")
-        .gap(12.0)
+fn agent_split_card(r: &Report, s: &App, p: &Pal) -> El {
+    let mut c = card("agents-card", p.violet, p)
         .grow(1.0)
-        .min_w(280.0)
+        .min_w(296.0)
+        .gap(13.0)
         .child(card_header("By agent", "Share of processed tokens", p));
     if r.agents.is_empty() {
-        c = c.child(
-            text("No agent activity in this period.")
-                .font(st_caption())
-                .color(p.text_secondary),
-        );
-        return c;
+        return c.child(empty_note("No agent activity in this period.", p));
     }
-    let bars: Vec<(String, f32)> = r
-        .agents
-        .iter()
-        .map(|a| (agent_name(&a.name), a.tokens as f32))
-        .collect();
-    c = c.child(
-        BarChart::new("chart-agents")
-            .label("Tokens by agent")
-            .bars(bars)
-            .horizontal()
-            .color(p.bar)
-            .format(|v| fmt_tokens(v.max(0.0).round() as u64))
-            .build(&kit),
-    );
-    let paid: Vec<String> = r
-        .agents
-        .iter()
-        .filter(|a| a.cost_micros > 0)
-        .map(|a| format!("{} {}", agent_name(&a.name), fmt_usd(a.cost_micros)))
-        .collect();
+    let mut list = col().key("chart-agents").w_full().gap(13.0);
+    for e in entries_agents(r, p).iter().take(7) {
+        let img = s.marks.get(e.mark_id);
+        list = list.child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(9.0)
+                        .child(mark_tile(img, &e.name, e.tint, 28.0, p))
+                        .child(
+                            text(e.name.clone())
+                                .font(st_name())
+                                .color(p.text)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!("{:.0}%", e.share * 100.0))
+                                .font(st_mono(11.0, 500.0))
+                                .color(e.tint)
+                                .w(36.0)
+                                .align(Align::End)
+                                .single_line(),
+                        )
+                        .child(
+                            text(fmt_tokens(e.tokens))
+                                .font(st_num())
+                                .color(p.text_secondary)
+                                .w(62.0)
+                                .align(Align::End)
+                                .single_line(),
+                        ),
+                )
+                .child(flex_bar(e.share, e.tint, p, 5.0)),
+        );
+    }
+    c = c.child(list);
+    let paid: Vec<&Row> = r.agents.iter().filter(|a| a.cost_micros > 0).collect();
     if !paid.is_empty() {
-        c = c.child(hline(p)).child(
-            text(format!("Billable: {}", paid.join(" · ")))
-                .font(st_caption())
-                .color(p.text_secondary)
-                .wrap(),
+        let mut bills = row().w_full().gap(6.0).items_center().flex_wrap();
+        for a in paid.iter().take(3) {
+            let tint = agent_tint(&a.name, p);
+            bills = bills.child(
+                row()
+                    .h(24.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .items_center()
+                    .radius(8.0)
+                    .fill(tint.alpha(0.10))
+                    .border(1.0, tint.alpha(0.22))
+                    .child(el().size(5.0, 5.0).radius(2.5).fill(tint))
+                    .child(
+                        text(format!(
+                            "{} {}",
+                            agent_name(&a.name),
+                            fmt_usd(a.cost_micros)
+                        ))
+                        .font(TextStyle::new(11.0, 600.0).features("'tnum' 1"))
+                        .color(p.text)
+                        .single_line(),
+                    ),
+            );
+        }
+        if paid.len() > 3 {
+            bills = bills.child(
+                text(format!("+{} more", paid.len() - 3))
+                    .font(st_caption())
+                    .color(p.text_muted)
+                    .single_line(),
+            );
+        }
+        c = c.child(hairline(p)).child(
+            col()
+                .w_full()
+                .gap(7.0)
+                .child(section_label("BILLABLE", p))
+                .child(bills),
         );
     }
     c
 }
 
-fn breakdown_header(full: bool, p: &Pal) -> El {
-    let mut r = row()
-        .w_full()
-        .h(26.0)
-        .gap(10.0)
-        .items_center()
-        .child(th("NAME", None, true, p))
-        .child(th("TOKENS", Some(if full { 92.0 } else { 64.0 }), false, p))
-        .child(th("SHARE", Some(if full { 96.0 } else { 44.0 }), false, p));
-    if full {
-        r = r.child(text("").w(48.0));
+fn th(label: &str, w: Option<f32>, grow: bool, end: bool, p: &Pal) -> El {
+    let mut t = text(label).font(st_th()).color(p.text_muted).single_line();
+    if let Some(w) = w {
+        t = t.w(w);
+        if end {
+            t = t.align(Align::End);
+        }
     }
-    r = r.child(th("COST", Some(if full { 88.0 } else { 68.0 }), false, p));
-    if full {
-        r = r.child(th("CALLS", Some(56.0), false, p));
+    if grow {
+        t = t.grow(1.0).min_w(0.0);
     }
-    r
+    t
 }
 
-fn breakdown_row(item: &Row, full: bool, p: &Pal) -> El {
-    let cost_color = if item.cost_micros > 0 {
-        p.text
-    } else {
-        p.text_muted
-    };
-    let mut r = row()
-        .w_full()
-        .h(38.0)
-        .gap(10.0)
-        .items_center()
-        .child(
-            text(item.name.clone())
-                .font(st_name())
-                .color(p.text)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(
-            text(fmt_tokens(item.tokens))
-                .font(st_num())
-                .color(p.text_secondary)
-                .w(if full { 92.0 } else { 64.0 })
-                .align(Align::End),
-        )
-        .child(share_bar(
-            item.share,
-            if full { 96.0 } else { 44.0 },
-            4.0,
-            p,
-        ));
-    if full {
-        r = r.child(
-            text(format!("{:.1}%", item.share * 100.0))
-                .font(st_num())
-                .color(p.text_muted)
-                .w(48.0)
-                .align(Align::End),
-        );
+fn small_tile(s: &App, e: &Entry, size: f32, p: &Pal) -> El {
+    match s.marks.get(e.mark_id) {
+        Some(im) => mark_tile(Some(im), &e.name, e.tint, size, p),
+        None => icon_tile(&ic::PROJECTS, p.text_muted, size),
     }
-    r = r.child(
-        text(fmt_usd(item.cost_micros))
-            .font(st_num())
-            .color(cost_color)
-            .w(if full { 88.0 } else { 68.0 })
-            .align(Align::End),
-    );
-    if full {
-        r = r.child(
-            text(fmt_int(item.calls))
-                .font(st_num())
-                .color(p.text_muted)
-                .w(56.0)
-                .align(Align::End),
-        );
-    }
-    r
 }
 
 fn breakdown_card(
     key: &'static str,
-    title: &'static str,
-    subtitle: &'static str,
-    rows: &[Row],
+    title: &str,
+    subtitle: &str,
+    rows: &[Entry],
+    s: &App,
     p: &Pal,
 ) -> El {
-    let mut c = card(p)
-        .key(key)
-        .gap(0.0)
+    let mut c = card(key, p.primary, p)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(12.0)
         .child(card_header(title, subtitle, p));
-    c = c
-        .child(el().h(10.0))
-        .child(breakdown_header(false, p))
-        .child(hline(p));
-    for (i, item) in rows.iter().enumerate() {
-        if i > 0 {
-            c = c.child(hline(p));
-        }
-        c = c.child(breakdown_row(item, false, p));
-    }
     if rows.is_empty() {
-        c = c.child(el().h(8.0)).child(
-            text("No data in this period.")
+        return c.child(empty_note("No data in this period.", p));
+    }
+    for (i, e) in rows.iter().take(6).enumerate() {
+        let mut line = row().w_full().items_center().gap(9.0).child(
+            text(format!("{:02}", i + 1))
+                .font(st_mono(10.0, 500.0))
+                .color(if i == 0 { e.tint } else { p.text_muted })
+                .w(18.0)
+                .single_line(),
+        );
+        let tile = if e.mark_id.is_empty() {
+            icon_tile(&ic::PROJECTS, p.text_muted, 22.0)
+        } else {
+            match s.marks.get(e.mark_id) {
+                Some(im) => mark_tile(Some(im), &e.name, e.tint, 22.0, p),
+                None => mark_tile(None, &e.name, e.tint, 22.0, p),
+            }
+        };
+        line = line
+            .child(tile)
+            .child(
+                text(e.name.clone())
+                    .font(st_name())
+                    .color(p.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                text(fmt_tokens(e.tokens))
+                    .font(st_num())
+                    .color(p.text_secondary)
+                    .single_line(),
+            )
+            .child(
+                text(fmt_usd(e.cost_micros))
+                    .font(st_num())
+                    .color(if e.cost_micros > 0 {
+                        p.text
+                    } else {
+                        p.text_muted
+                    })
+                    .w(72.0)
+                    .align(Align::End)
+                    .single_line(),
+            );
+        c = c.child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(line)
+                .child(flex_bar(e.share, e.tint, p, 4.0)),
+        );
+    }
+    if rows.len() > 6 {
+        c = c.child(
+            text(format!("+{} more in the full list", rows.len() - 6))
                 .font(st_caption())
-                .color(p.text_secondary),
+                .color(p.text_muted)
+                .single_line(),
         );
     }
     c
 }
 
-fn tools_header(full: bool, p: &Pal) -> El {
-    let mut r = row()
+fn tools_table(
+    tools: &[ToolRow],
+    full: bool,
+    key: &'static str,
+    header_card: Option<(&str, &str)>,
+    p: &Pal,
+) -> El {
+    let mut c = match header_card {
+        Some((title, subtitle)) => card(key, p.warning, p)
+            .gap(12.0)
+            .child(card_header(title, subtitle, p)),
+        None => card(key, p.warning, p).gap(0.0),
+    };
+    // Column header.
+    let mut head = row()
         .w_full()
         .h(26.0)
         .gap(10.0)
         .items_center()
-        .child(
+        .child(el().w(26.0));
+    if full {
+        head = head.child(
             text("KIND")
                 .font(st_th())
                 .color(p.text_muted)
                 .single_line()
-                .w(if full { 84.0 } else { 64.0 })
+                .w(70.0)
                 .align(Align::Center),
-        )
-        .child(th("TOOL", None, true, p))
-        .child(th("CALLS", Some(if full { 60.0 } else { 44.0 }), false, p));
-    if full {
-        r = r.child(th("TURNS", Some(56.0), false, p));
+        );
     }
-    r.child(th(
+    head = head.child(th("TOOL", None, true, false, p)).child(th(
+        "CALLS",
+        Some(if full { 56.0 } else { 46.0 }),
+        false,
+        true,
+        p,
+    ));
+    if full {
+        head = head.child(th("TURNS", Some(56.0), false, true, p));
+    }
+    head = head.child(th(
         "TURN COST",
         Some(if full { 88.0 } else { 72.0 }),
         false,
+        true,
         p,
-    ))
-}
-
-fn tool_row(t: &ToolRow, full: bool, p: &Pal) -> El {
-    let c = kind_color(&t.kind, p);
-    let mut r = row()
-        .w_full()
-        .h(36.0)
-        .gap(10.0)
-        .items_center()
-        .child(chip(
-            &t.kind.to_uppercase(),
-            c,
-            Some(if full { 84.0 } else { 64.0 }),
-            p,
-        ))
-        .child(
-            text(tool_display(t))
-                .font(st_name())
-                .color(p.text)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(
-            text(fmt_int(t.calls))
-                .font(st_num())
-                .color(p.text_secondary)
-                .w(if full { 60.0 } else { 44.0 })
-                .align(Align::End),
-        );
-    if full {
-        r = r.child(
-            text(fmt_int(t.turns))
-                .font(st_num())
-                .color(p.text_muted)
-                .w(56.0)
-                .align(Align::End),
-        );
-    }
-    r.child(
-        text(fmt_usd(t.cost_micros))
-            .font(st_num())
-            .color(if t.cost_micros > 0 {
-                p.text
-            } else {
-                p.text_muted
-            })
-            .w(if full { 88.0 } else { 72.0 })
-            .align(Align::End),
-    )
-}
-
-fn tools_card(tools: &[ToolRow], full: bool, key: &'static str, p: &Pal) -> El {
-    let mut c = if full {
-        card(p).key(key).gap(0.0)
-    } else {
-        card(p).key(key).gap(0.0).child(card_header(
-            "Tool attribution",
-            "What the tokens were spent on",
-            p,
-        ))
-    };
-    c = c.child(el().h(if full { 0.0 } else { 10.0 }));
-    c = c.child(tools_header(full, p)).child(hline(p));
-    for (i, t) in tools.iter().enumerate() {
-        if i > 0 {
-            c = c.child(hline(p));
+    ));
+    c = c.child(head).child(hairline(p));
+    for t in tools {
+        let (icon, kc) = kind_icon(&t.kind, p);
+        let mut r = row()
+            .w_full()
+            .h(46.0)
+            .gap(10.0)
+            .items_center()
+            .child(icon_tile(icon, kc, 26.0));
+        if full {
+            r = r.child(
+                row().w(70.0).justify_center().child(
+                    row()
+                        .h(22.0)
+                        .px(8.0)
+                        .center()
+                        .radius(6.0)
+                        .fill(kc.alpha(0.12))
+                        .border(1.0, kc.alpha(0.25))
+                        .child(
+                            text(t.kind.to_uppercase())
+                                .font(TextStyle::new(9.5, 700.0).tracking(0.9))
+                                .color(kc)
+                                .single_line(),
+                        ),
+                ),
+            );
         }
-        c = c.child(tool_row(t, full, p));
+        let sub = match (&t.server, full) {
+            (Some(server), _) => format!("{} · {}", t.kind, server),
+            (None, true) => "Local tool".to_string(),
+            (None, false) => t.kind.clone(),
+        };
+        r = r
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(tool_display(t))
+                            .font(st_name())
+                            .color(p.text)
+                            .truncate(),
+                    )
+                    .child(
+                        text(sub)
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(p.text_muted)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                text(fmt_int(t.calls))
+                    .font(st_num())
+                    .color(p.text_secondary)
+                    .w(if full { 56.0 } else { 46.0 })
+                    .align(Align::End),
+            );
+        if full {
+            r = r.child(
+                text(fmt_int(t.turns))
+                    .font(st_num())
+                    .color(p.text_muted)
+                    .w(56.0)
+                    .align(Align::End),
+            );
+        }
+        r = r.child(
+            text(fmt_usd(t.cost_micros))
+                .font(st_num())
+                .color(if t.cost_micros > 0 {
+                    p.text
+                } else {
+                    p.text_muted
+                })
+                .w(if full { 88.0 } else { 72.0 })
+                .align(Align::End),
+        );
+        c = c.child(r).child(hairline(p));
     }
     if tools.is_empty() {
-        c = c.child(el().h(8.0)).child(
+        c = c.child(
             text("No tool calls recorded in this period.")
                 .font(st_caption())
                 .color(p.text_secondary),
         );
     }
-    c = c.child(el().h(8.0)).child(
+    c.child(
         text("Turn cost counts the full cost of every turn that used the tool; rows overlap.")
             .font(st_caption())
             .color(p.text_muted)
             .wrap(),
-    );
-    c
+    )
 }
 
-fn session_row(s: &SessionRow, p: &Pal) -> El {
-    let project = if s.project.is_empty() {
-        "No project".to_string()
+fn tools_card(r: &Report, full: bool, key: &'static str, p: &Pal) -> El {
+    let header = if full {
+        None
     } else {
-        s.project.clone()
+        Some(("Tool attribution", "What the tokens were spent on"))
     };
-    let meta = format!(
-        "{} · {} · {} · {}",
-        agent_name(&s.agent),
-        if s.model.is_empty() {
-            "unknown"
+    tools_table(&r.tools, full, key, header, p)
+}
+
+fn sessions_card(r: &Report, s: &App, p: &Pal) -> El {
+    let mut c = card("sessions-card", p.primary, p)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .child(card_header("Recent sessions", "Latest activity first", p));
+    if r.sessions.is_empty() {
+        return c.child(empty_note("No sessions in this period.", p));
+    }
+    for (i, ses) in r.sessions.iter().take(6).enumerate() {
+        if i > 0 {
+            c = c.child(hairline(p));
+        }
+        let tint = agent_tint(&ses.agent, p);
+        let name = agent_name(&ses.agent);
+        let project = if ses.project.is_empty() {
+            "No project".to_string()
         } else {
-            &s.model
-        },
-        fmt_tokens(s.tokens),
-        fmt_when(s.ts_ms)
-    );
-    col()
-        .w_full()
-        .py(9.0)
-        .gap(3.0)
-        .child(
+            ses.project.clone()
+        };
+        let meta = format!(
+            "{} · {} · {}",
+            name,
+            if ses.model.is_empty() {
+                "unknown"
+            } else {
+                &ses.model
+            },
+            fmt_when(ses.ts_ms)
+        );
+        c = c.child(
             row()
                 .w_full()
+                .py(6.0)
                 .gap(10.0)
                 .items_center()
+                .child(mark_tile(s.marks.agent(&ses.agent), &name, tint, 28.0, p))
                 .child(
-                    text(project)
-                        .font(st_name())
-                        .color(p.text)
+                    col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .truncate(),
+                        .gap(2.0)
+                        .child(text(project).font(st_name()).color(p.text).truncate())
+                        .child(
+                            text(meta)
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(p.text_secondary)
+                                .truncate(),
+                        ),
                 )
                 .child(
-                    text(fmt_usd(s.cost_micros))
-                        .font(st_num())
-                        .color(if s.cost_micros > 0 {
-                            p.text
-                        } else {
-                            p.text_muted
-                        }),
+                    col()
+                        .items_end()
+                        .gap(2.0)
+                        .child(
+                            text(fmt_usd(ses.cost_micros))
+                                .font(st_num())
+                                .color(if ses.cost_micros > 0 {
+                                    p.text
+                                } else {
+                                    p.text_muted
+                                })
+                                .single_line(),
+                        )
+                        .child(
+                            text(fmt_tokens(ses.tokens))
+                                .font(st_mono(10.5, 500.0))
+                                .color(p.text_muted)
+                                .single_line(),
+                        ),
                 ),
-        )
-        .child(
-            text(meta)
-                .font(st_caption())
-                .color(p.text_secondary)
-                .truncate(),
-        )
-}
-
-fn sessions_card(sessions: &[SessionRow], p: &Pal) -> El {
-    let mut c = card(p).key("sessions-card").gap(0.0).child(card_header(
-        "Recent sessions",
-        "Latest activity first",
-        p,
-    ));
-    c = c.child(el().h(10.0));
-    if sessions.is_empty() {
-        c = c.child(
-            text("No sessions in this period.")
-                .font(st_caption())
-                .color(p.text_secondary),
         );
-        return c;
     }
-    for (i, s) in sessions.iter().enumerate() {
-        if i > 0 {
-            c = c.child(hline(p));
-        }
-        c = c.child(session_row(s, p));
-    }
-    c
+    c.child(hairline(p)).child(
+        row()
+            .key("sessions-all")
+            .role("button")
+            .label("View all sessions")
+            .w_full()
+            .h(32.0)
+            .px(8.0)
+            .items_center()
+            .justify_between()
+            .radius(8.0)
+            .cursor(Cursor::Pointer)
+            .hover_fill(p.card.alpha(0.8))
+            .press_scale(0.98)
+            .on_press(|s: &mut App, _: &mut Tx| s.tab = Tab::Sessions)
+            .child(
+                text(match r.sessions.len() {
+                    n if n > 6 => format!("All {n} sessions"),
+                    _ => "All sessions".to_string(),
+                })
+                .font(TextStyle::new(12.0, 600.0))
+                .color(p.primary_hi)
+                .single_line(),
+            )
+            .child(svg_icon(&ic::CHEVRON_RIGHT, 13.0).color(p.primary_hi)),
+    )
 }
 
 fn overview(r: &Report, s: &App, p: &Pal) -> El {
@@ -1580,6 +2333,7 @@ fn overview(r: &Report, s: &App, p: &Pal) -> El {
         .key("tab-overview")
         .w_full()
         .gap(16.0)
+        .child(today_hero(r, p))
         .child(stat_row(r, p))
         .child(
             row()
@@ -1587,41 +2341,37 @@ fn overview(r: &Report, s: &App, p: &Pal) -> El {
                 .gap(16.0)
                 .items_stretch()
                 .child(daily_card(r, s, p))
-                .child(agent_split_card(r, p)),
+                .child(agent_split_card(r, s, p)),
         )
         .child(
             row()
                 .w_full()
                 .gap(16.0)
                 .items_stretch()
-                .child(
-                    breakdown_card("models-card", "Top models", "By token volume", &r.models, p)
-                        .grow(1.35)
-                        .min_w(0.0),
-                )
-                .child(
-                    breakdown_card(
-                        "projects-card",
-                        "Top projects",
-                        "Where the work happened",
-                        &r.projects,
-                        p,
-                    )
-                    .grow(1.0)
-                    .min_w(0.0),
-                ),
+                .child(breakdown_card(
+                    "models-card",
+                    "Top models",
+                    "By token volume",
+                    &entries_models(r, p),
+                    s,
+                    p,
+                ))
+                .child(breakdown_card(
+                    "projects-card",
+                    "Top projects",
+                    "Where the work happened",
+                    &entries_projects(r, p),
+                    s,
+                    p,
+                )),
         )
         .child(
             row()
                 .w_full()
                 .gap(16.0)
                 .items_stretch()
-                .child(
-                    tools_card(&r.tools, false, "tools-card", p)
-                        .grow(1.35)
-                        .min_w(0.0),
-                )
-                .child(sessions_card(&r.sessions, p).grow(1.0).min_w(0.0)),
+                .child(tools_card(r, false, "tools-card", p).grow(1.35).min_w(0.0))
+                .child(sessions_card(r, s, p).grow(1.0).min_w(0.0)),
         )
 }
 
@@ -1629,151 +2379,359 @@ fn overview(r: &Report, s: &App, p: &Pal) -> El {
 // Detail tabs
 // ---------------------------------------------------------------------------
 
-fn breakdown_tab(
-    key: &'static str,
-    title: &'static str,
-    subtitle: &'static str,
-    chart_label: &'static str,
-    chart_key: &'static str,
-    rows: &[Row],
+fn tab_hero(
+    title: &str,
+    subtitle: &str,
+    icon: &'static Icon,
+    tint: Color,
+    stat_value: &str,
+    stat_label: &str,
     p: &Pal,
 ) -> El {
-    let kit = kit_for(p);
-    let mut top = card(p).gap(10.0).child(card_header(title, subtitle, p));
-    let bars: Vec<(String, f32)> = rows
-        .iter()
-        .take(10)
-        .map(|r| (r.name.clone(), r.tokens as f32))
-        .collect();
-    if bars.is_empty() {
-        top = top.child(
-            text("No data in this period.")
-                .font(st_caption())
-                .color(p.text_secondary),
-        );
-    } else {
-        top = top.child(
-            BarChart::new(chart_key)
-                .label(chart_label)
-                .bars(bars)
-                .horizontal()
-                .color(p.bar)
-                .format(|v| fmt_tokens(v.max(0.0).round() as u64))
-                .build(&kit),
-        );
-    }
-    let mut table = card(p)
+    glass(20.0, tint, p)
+        .padding(20.0)
         .gap(0.0)
-        .child(breakdown_header(true, p))
-        .child(hline(p));
-    for (i, item) in rows.iter().enumerate() {
-        if i > 0 {
-            table = table.child(hline(p));
+        .radial_gradient(
+            [0.85, 0.2],
+            [460.0, 240.0],
+            [
+                (0.0, tint.alpha(0.24)),
+                (0.5, tint.alpha(0.06)),
+                (1.0, tint.alpha(0.0)),
+            ],
+        )
+        .border_gradient(1.0, tint.alpha(0.5), p.border_soft)
+        .box_shadow(glow_shadow(tint.alpha(0.25), 12.0, 40.0, -14.0))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(14.0)
+                .child(icon_tile(icon, tint, 44.0))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            text(title)
+                                .font(TextStyle::new(22.0, 600.0).tracking(-0.5))
+                                .color(p.text)
+                                .single_line(),
+                        )
+                        .child(
+                            text(subtitle)
+                                .font(TextStyle::new(12.5, 400.0))
+                                .color(p.text_secondary)
+                                .single_line(),
+                        ),
+                )
+                .child(
+                    col()
+                        .items_end()
+                        .gap(1.0)
+                        .child(
+                            text(stat_value)
+                                .font(
+                                    TextStyle::new(24.0, 700.0)
+                                        .tracking(-0.6)
+                                        .features("'tnum' 1"),
+                                )
+                                .color(p.text)
+                                .single_line(),
+                        )
+                        .child(
+                            text(stat_label)
+                                .font(st_caption())
+                                .color(p.text_muted)
+                                .single_line(),
+                        ),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn breakdown_tab(
+    key: &'static str,
+    chart_key: &'static str,
+    title: &str,
+    subtitle: &str,
+    chart_title: &str,
+    chart_subtitle: &str,
+    icon: &'static Icon,
+    tint: Color,
+    entries: &[Entry],
+    stat_value: &str,
+    stat_label: &str,
+    s: &App,
+    p: &Pal,
+) -> El {
+    let mut chart =
+        card(chart_key, tint, p)
+            .gap(14.0)
+            .child(card_header(chart_title, chart_subtitle, p));
+    if entries.is_empty() {
+        chart = chart.child(empty_note("No data in this period.", p));
+    } else {
+        let mut rows = col().w_full().gap(12.0);
+        for e in entries.iter().take(8) {
+            rows = rows.child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_center()
+                    .child(small_tile(s, e, 22.0, p))
+                    .child(
+                        text(e.name.clone())
+                            .font(st_name())
+                            .color(p.text)
+                            .w(178.0)
+                            .truncate(),
+                    )
+                    .child(flex_bar(e.share, e.tint, p, 8.0))
+                    .child(
+                        text(fmt_tokens(e.tokens))
+                            .font(st_num())
+                            .color(p.text)
+                            .w(78.0)
+                            .align(Align::End)
+                            .single_line(),
+                    ),
+            );
         }
-        table = table.child(breakdown_row(item, true, p));
+        chart = chart.child(rows);
     }
-    if rows.is_empty() {
-        table = table.child(el().h(8.0)).child(
-            text("No data in this period.")
-                .font(st_caption())
-                .color(p.text_secondary),
+
+    let mut table = card("breakdown-table", tint, p).gap(0.0).child(
+        row()
+            .w_full()
+            .h(28.0)
+            .gap(10.0)
+            .items_center()
+            .px(4.0)
+            .child(th("NAME", None, true, false, p))
+            .child(th("TOKENS", Some(86.0), false, true, p))
+            .child(th("SHARE", Some(96.0), false, false, p))
+            .child(th("", Some(46.0), false, true, p))
+            .child(th("COST", Some(86.0), false, true, p))
+            .child(th("CALLS", Some(54.0), false, true, p)),
+    );
+    if entries.is_empty() {
+        table = table
+            .child(el().h(8.0))
+            .child(empty_note("No data in this period.", p));
+    }
+    for e in entries {
+        table = table.child(
+            row()
+                .w_full()
+                .h(46.0)
+                .gap(10.0)
+                .items_center()
+                .px(4.0)
+                .radius(8.0)
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(9.0)
+                        .items_center()
+                        .child(small_tile(s, e, 24.0, p))
+                        .child(
+                            text(e.name.clone())
+                                .font(st_name())
+                                .color(p.text)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text(fmt_tokens(e.tokens))
+                        .font(st_num())
+                        .color(p.text_secondary)
+                        .w(86.0)
+                        .align(Align::End)
+                        .single_line(),
+                )
+                .child(row().w(96.0).child(flex_bar(e.share, e.tint, p, 4.0)))
+                .child(
+                    text(format!("{:.1}%", e.share * 100.0))
+                        .font(st_mono(11.0, 500.0))
+                        .color(p.text_muted)
+                        .w(46.0)
+                        .align(Align::End)
+                        .single_line(),
+                )
+                .child(
+                    text(fmt_usd(e.cost_micros))
+                        .font(st_num())
+                        .color(if e.cost_micros > 0 {
+                            p.text
+                        } else {
+                            p.text_muted
+                        })
+                        .w(86.0)
+                        .align(Align::End)
+                        .single_line(),
+                )
+                .child(
+                    text(fmt_int(e.calls))
+                        .font(st_num())
+                        .color(p.text_muted)
+                        .w(54.0)
+                        .align(Align::End)
+                        .single_line(),
+                ),
         );
     }
-    col().key(key).w_full().gap(16.0).child(top).child(table)
+
+    col()
+        .key(key)
+        .w_full()
+        .gap(16.0)
+        .child(tab_hero(
+            title, subtitle, icon, tint, stat_value, stat_label, p,
+        ))
+        .child(chart)
+        .child(table)
 }
 
 fn tools_tab(r: &Report, p: &Pal) -> El {
-    let kit = kit_for(p);
-    let mut top = card(p).gap(10.0).child(card_header(
-        "What the tokens were spent on",
-        "Tool calls in this period",
-        p,
-    ));
-    let bars: Vec<(String, f32)> = r
-        .tools
-        .iter()
-        .take(10)
-        .map(|t| (tool_display(t), t.calls as f32))
-        .collect();
-    if bars.is_empty() {
-        top = top.child(
-            text("No tool calls recorded in this period.")
-                .font(st_caption())
-                .color(p.text_secondary),
-        );
+    let total_calls: u64 = r.tools.iter().map(|t| t.calls).sum();
+    let max_calls = r.tools.iter().map(|t| t.calls).max().unwrap_or(1) as f32;
+    let mut chart = card("chart-tools", p.warning, p)
+        .gap(14.0)
+        .child(card_header(
+            "Calls by tool",
+            "Tool invocations in this period",
+            p,
+        ));
+    if r.tools.is_empty() {
+        chart = chart.child(empty_note("No tool calls recorded in this period.", p));
     } else {
-        top = top.child(
-            BarChart::new("chart-tools")
-                .label("Calls by tool")
-                .bars(bars)
-                .horizontal()
-                .color(p.bar)
-                .format(|v| fmt_int(v.max(0.0).round() as u64))
-                .build(&kit),
-        );
+        let mut rows = col().w_full().gap(12.0);
+        for t in r.tools.iter().take(8) {
+            let (icon, kc) = kind_icon(&t.kind, p);
+            let share = (t.calls as f32 / max_calls.max(1.0)).clamp(0.0, 1.0) as f64;
+            rows = rows.child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_center()
+                    .child(icon_tile(icon, kc, 22.0))
+                    .child(
+                        text(tool_display(t))
+                            .font(st_name())
+                            .color(p.text)
+                            .w(190.0)
+                            .truncate(),
+                    )
+                    .child(flex_bar(share, kc, p, 8.0))
+                    .child(
+                        text(fmt_int(t.calls))
+                            .font(st_num())
+                            .color(p.text)
+                            .w(64.0)
+                            .align(Align::End)
+                            .single_line(),
+                    ),
+            );
+        }
+        chart = chart.child(rows);
     }
     col()
         .key("tab-tools")
         .w_full()
         .gap(16.0)
-        .child(top)
-        .child(tools_card(&r.tools, true, "tools-full", p))
+        .child(tab_hero(
+            "Tool attribution",
+            "Which tools the tokens were spent on",
+            &ic::TOOL,
+            p.warning,
+            &fmt_int(total_calls),
+            "tool calls in period",
+            p,
+        ))
+        .child(chart)
+        .child(tools_card(r, true, "tools-full", p))
 }
 
-fn sessions_tab(r: &Report, p: &Pal) -> El {
-    let mut table = card(p)
-        .gap(0.0)
-        .child(
-            row()
-                .w_full()
-                .h(26.0)
-                .gap(10.0)
-                .items_center()
-                .child(th("AGENT", Some(118.0), false, p))
-                .child(th("PROJECT", None, true, p))
-                .child(th("MODEL", Some(210.0), false, p))
-                .child(th("WHEN", Some(126.0), false, p))
-                .child(th("TOKENS", Some(84.0), false, p))
-                .child(th("COST", Some(84.0), false, p))
-                .child(th("CALLS", Some(56.0), false, p)),
-        )
-        .child(hline(p));
-    for (i, s) in r.sessions.iter().enumerate() {
-        if i > 0 {
-            table = table.child(hline(p));
+fn sessions_tab(r: &Report, s: &App, p: &Pal) -> El {
+    let total_tokens: u64 = r.sessions.iter().map(|x| x.tokens).sum();
+    let mut table = card("sessions-table", p.primary, p).gap(0.0).child(
+        row()
+            .w_full()
+            .h(30.0)
+            .gap(10.0)
+            .items_center()
+            .px(6.0)
+            .child(th("AGENT", Some(134.0), false, false, p))
+            .child(th("PROJECT", None, true, false, p))
+            .child(th("MODEL", Some(190.0), false, false, p))
+            .child(th("WHEN", Some(118.0), false, false, p))
+            .child(th("TOKENS", Some(78.0), false, true, p))
+            .child(th("COST", Some(82.0), false, true, p))
+            .child(th("CALLS", Some(52.0), false, true, p)),
+    );
+    if r.sessions.is_empty() {
+        table = table
+            .child(el().h(8.0))
+            .child(empty_note("No sessions in this period.", p));
+    }
+    for ses in &r.sessions {
+        let tint = agent_tint(&ses.agent, p);
+        let name = agent_name(&ses.agent);
+        let mut chip = row()
+            .h(26.0)
+            .pl(5.0)
+            .pr(8.0)
+            .gap(6.0)
+            .items_center()
+            .radius(8.0)
+            .fill(tint.alpha(0.10))
+            .border(1.0, tint.alpha(0.22));
+        chip = match s.marks.agent(&ses.agent) {
+            Some(im) => chip.child(img_el(im, 16.0)),
+            None => chip.child(el().size(6.0, 6.0).radius(3.0).fill(tint)),
+        };
+        chip = chip.child(
+            text(name)
+                .font(TextStyle::new(11.5, 600.0))
+                .color(tint)
+                .single_line(),
+        );
+        let model = if ses.model.is_empty() {
+            "unknown".to_string()
+        } else {
+            ses.model.clone()
+        };
+        let model_mark = s.marks.get(marks::model_mark(&ses.model));
+        let mut model_chip = row()
+            .h(24.0)
+            .px(7.0)
+            .gap(5.0)
+            .items_center()
+            .radius(7.0)
+            .fill(p.bg.alpha(0.6))
+            .border(1.0, p.border_soft);
+        if let Some(im) = model_mark {
+            model_chip = model_chip.child(img_el(im, 13.0));
         }
-        let c = agent_color(&s.agent, p);
-        let when = fmt_when(s.ts_ms);
         table = table.child(
             row()
                 .w_full()
-                .h(40.0)
+                .h(48.0)
                 .gap(10.0)
                 .items_center()
+                .px(6.0)
+                .radius(8.0)
+                .child(row().w(134.0).child(chip))
                 .child(
-                    row().w(118.0).child(
-                        row()
-                            .key("session-agent")
-                            .h(22.0)
-                            .px(8.0)
-                            .gap(6.0)
-                            .items_center()
-                            .radius(6.0)
-                            .fill(c.alpha(0.14))
-                            .child(el().size(5.0, 5.0).radius(2.5).fill(c))
-                            .child(
-                                text(agent_name(&s.agent))
-                                    .font(TextStyle::new(11.5, 600.0))
-                                    .color(c)
-                                    .single_line(),
-                            ),
-                    ),
-                )
-                .child(
-                    text(if s.project.is_empty() {
+                    text(if ses.project.is_empty() {
                         "No project".to_string()
                     } else {
-                        s.project.clone()
+                        ses.project.clone()
                     })
                     .font(st_name())
                     .color(p.text)
@@ -1782,135 +2740,200 @@ fn sessions_tab(r: &Report, p: &Pal) -> El {
                     .truncate(),
                 )
                 .child(
-                    text(if s.model.is_empty() {
-                        "unknown".to_string()
-                    } else {
-                        s.model.clone()
-                    })
-                    .font(st_caption())
-                    .color(p.text_secondary)
-                    .w(210.0)
-                    .truncate(),
+                    row().w(190.0).child(
+                        model_chip.child(
+                            text(model)
+                                .font(st_mono(10.5, 500.0))
+                                .color(p.text_secondary)
+                                .truncate(),
+                        ),
+                    ),
                 )
                 .child(
-                    text(when)
+                    text(fmt_when(ses.ts_ms))
                         .font(st_caption())
                         .color(p.text_secondary)
-                        .w(126.0)
+                        .w(118.0)
                         .single_line(),
                 )
                 .child(
-                    text(fmt_tokens(s.tokens))
+                    text(fmt_tokens(ses.tokens))
                         .font(st_num())
                         .color(p.text_secondary)
-                        .w(84.0)
-                        .align(Align::End),
+                        .w(78.0)
+                        .align(Align::End)
+                        .single_line(),
                 )
                 .child(
-                    text(fmt_usd(s.cost_micros))
+                    text(fmt_usd(ses.cost_micros))
                         .font(st_num())
-                        .color(if s.cost_micros > 0 {
+                        .color(if ses.cost_micros > 0 {
                             p.text
                         } else {
                             p.text_muted
                         })
-                        .w(84.0)
-                        .align(Align::End),
+                        .w(82.0)
+                        .align(Align::End)
+                        .single_line(),
                 )
                 .child(
-                    text(fmt_int(s.calls))
+                    text(fmt_int(ses.calls))
                         .font(st_num())
                         .color(p.text_muted)
-                        .w(56.0)
-                        .align(Align::End),
+                        .w(52.0)
+                        .align(Align::End)
+                        .single_line(),
                 ),
         );
     }
-    if r.sessions.is_empty() {
-        table = table.child(el().h(8.0)).child(
-            text("No sessions in this period.")
-                .font(st_caption())
-                .color(p.text_secondary),
-        );
-    }
-    col().key("tab-sessions").w_full().gap(16.0).child(table)
+    col()
+        .key("tab-sessions")
+        .w_full()
+        .gap(16.0)
+        .child(tab_hero(
+            "Sessions",
+            "Latest activity across every agent",
+            &ic::SESSIONS,
+            p.primary,
+            &fmt_tokens(total_tokens),
+            "tokens in recent sessions",
+            p,
+        ))
+        .child(table)
 }
 
 // ---------------------------------------------------------------------------
 // Frame assembly
 // ---------------------------------------------------------------------------
 
+fn placeholder(
+    s: &App,
+    key: &'static str,
+    title: &str,
+    body: String,
+    loading: bool,
+    p: &Pal,
+) -> El {
+    let mut logo = logo_el(s, 64.0, p);
+    if loading {
+        logo = logo.looping(LoopSpec::opacity(1.8, 0.0, 0.5, 1.0));
+    }
+    glass(22.0, p.primary, p)
+        .key(key)
+        .w_full()
+        .min_h(420.0)
+        .padding(32.0)
+        .items_center()
+        .justify_center()
+        .gap(14.0)
+        .child(logo)
+        .child(
+            text(title)
+                .font(TextStyle::new(22.0, 600.0).tracking(-0.4))
+                .color(p.text)
+                .align(Align::Center),
+        )
+        .child(
+            text(body)
+                .font(TextStyle::new(13.0, 400.0))
+                .color(p.text_secondary)
+                .max_w(440.0)
+                .align(Align::Center)
+                .wrap(),
+        )
+}
+
 fn content_el(s: &App, p: &Pal) -> El {
     let report = s.report.as_ref().filter(|r| r.days == s.period);
     let body = match report {
         None => match &s.error {
-            Some(err) => placeholder("state-error", "Could not load usage", tail(err, 180), p),
+            Some(err) => placeholder(
+                s,
+                "state-error",
+                "Could not load usage",
+                tail(err, 180),
+                false,
+                p,
+            ),
             None => placeholder(
+                s,
                 "state-loading",
                 "Reading local usage…",
                 format!(
                     "Scanning agent logs for the last {} days. First launches can take a few seconds.",
                     s.period
                 ),
+                true,
                 p,
             ),
         },
         Some(r) if r.totals.calls == 0 => placeholder(
+            s,
             "state-empty",
             "Nothing recorded yet",
             format!(
                 "No usage found between {} and {}. Run an agent, then press Scan now.",
                 r.from_day, r.to_day
             ),
+            false,
             p,
         ),
         Some(r) => match s.tab {
             Tab::Overview => overview(r, s, p),
-            Tab::Agents => {
-                let rows: Vec<Row> = r
-                    .agents
-                    .iter()
-                    .map(|a| Row {
-                        name: agent_name(&a.name),
-                        ..a.clone()
-                    })
-                    .collect();
-                breakdown_tab(
-                    "tab-agents",
-                    "Tokens by agent",
-                    "Which coding agent consumes the most",
-                    "Tokens by agent",
-                    "tab-chart-agents",
-                    &rows,
-                    p,
-                )
-            }
+            Tab::Agents => breakdown_tab(
+                "tab-agents",
+                "tab-chart-agents",
+                "Agents",
+                "Which coding agent consumes the most",
+                "Tokens by agent",
+                "Processed tokens per agent",
+                &ic::AGENTS,
+                p.violet,
+                &entries_agents(r, p),
+                &fmt_tokens(r.totals.tokens),
+                "tokens in period",
+                s,
+                p,
+            ),
             Tab::Models => breakdown_tab(
                 "tab-models",
-                "Tokens by model",
+                "tab-chart-models",
+                "Models",
                 "Top 10 models by processed tokens",
                 "Tokens by model",
-                "tab-chart-models",
-                &r.models,
+                "Provider share of processed tokens",
+                &ic::MODELS,
+                p.primary,
+                &entries_models(r, p),
+                &fmt_tokens(r.totals.tokens),
+                "tokens in period",
+                s,
                 p,
             ),
             Tab::Projects => breakdown_tab(
                 "tab-projects",
-                "Tokens by project",
+                "tab-chart-projects",
+                "Projects",
                 "Top 10 working directories",
                 "Tokens by project",
-                "tab-chart-projects",
-                &r.projects,
+                "Where the tokens were spent",
+                &ic::PROJECTS,
+                p.cyan,
+                &entries_projects(r, p),
+                &fmt_tokens(r.totals.tokens),
+                "tokens in period",
+                s,
                 p,
             ),
             Tab::Tools => tools_tab(r, p),
-            Tab::Sessions => sessions_tab(r, p),
+            Tab::Sessions => sessions_tab(r, s, p),
         },
     };
     col()
         .key("content")
         .w_full()
-        .padding(26.0)
+        .padding(24.0)
+        .pt(18.0)
         .gap(16.0)
         .child(body)
 }
@@ -1921,8 +2944,13 @@ fn view(s: &App, _cx: &mut Cx<App>) -> El {
         .grow(1.0)
         .min_w(0.0)
         .h_full()
+        .fill(p.bg)
+        .linear_gradient(
+            PI,
+            [(0.0, p.bg_soft.alpha(0.95)), (0.26, p.bg), (1.0, p.bg)],
+        )
         .child(topbar_el(s, &p))
-        .child(el().w_full().h(1.0).fill(p.border_soft))
+        .child(hairline(&p))
         .child(
             col()
                 .key("content-scroll")
@@ -1938,6 +2966,7 @@ fn view(s: &App, _cx: &mut Cx<App>) -> El {
         .h_full()
         .fill(p.bg)
         .items_stretch()
+        .motion(Spring::new(0.32, 0.15))
         .child(sidebar_el(s, &p))
         .child(el().w(1.0).h_full().fill(p.border_soft))
         .child(main)
@@ -1982,8 +3011,17 @@ fn scene_cost(s: &mut App) {
     s.metric = Metric::Cost;
 }
 
+fn scene_collapsed(s: &mut App) {
+    s.sidebar_open = false;
+}
+
 fn main() {
+    if let Some(png) = app_icon_png() {
+        let _ = rune::set_app_icon(png);
+    }
     rune::run(AppSpec::<App> {
+        fonts: FONT_FILES,
+        families: FONT_FAMILIES,
         scenes: &[
             ("noir", scene_noir),
             ("agents", scene_agents),
@@ -1993,6 +3031,7 @@ fn main() {
             ("sessions", scene_sessions),
             ("noir-overview", scene_noir_overview),
             ("cost", scene_cost),
+            ("collapsed", scene_collapsed),
         ],
         setup: Some(setup),
         poll: Some(poll),
@@ -2008,7 +3047,7 @@ fn main() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
-    use wt_store::report::{DayPoint, Totals};
+    use wt_store::report::{SessionRow, Totals};
 
     fn row(name: &str, tokens: u64, cost: i64, calls: u64) -> Row {
         Row {
@@ -2119,6 +3158,7 @@ mod tests {
             metric: Metric::Tokens,
             theme: ThemeId::Widetok,
             saved_theme: ThemeId::Widetok,
+            sidebar_open: true,
             report: Some(report),
             scan: None,
             scanning: false,
@@ -2127,6 +3167,7 @@ mod tests {
             jobs: job_tx,
             inbox: msg_rx,
             waker_slot: Arc::new(Mutex::new(None)),
+            marks: Marks::load(noop_waker()),
         };
         (app, job_rx, msg_tx)
     }
@@ -2145,6 +3186,9 @@ mod tests {
         rt.frame(0.0);
         for key in [
             "nav-overview",
+            "sidebar-toggle",
+            "period-30",
+            "stat-today",
             "stat-tokens",
             "stat-cost",
             "chart-daily",
@@ -2153,6 +3197,9 @@ mod tests {
             "projects-card",
             "tools-card",
             "sessions-card",
+            "sessions-all",
+            "theme-widetok",
+            "theme-noir",
             "scan-now",
         ] {
             assert!(rt.presented(key).is_some(), "missing element {key}");
@@ -2175,9 +3222,40 @@ mod tests {
     }
 
     #[test]
-    fn nav_clicks_swap_the_active_tab() {
+    fn sidebar_collapses_to_a_rail_and_keeps_navigation() {
         let (app, _jobs, _msgs) = test_app(fixture(30, 7152));
         let mut rt = Runtime::new(app, view, (1280.0, 860.0), env());
+        rt.frame(0.0);
+        rt.click("sidebar-toggle");
+        assert!(!rt.state.sidebar_open);
+        // Exiting nodes stay presented until their transition settles.
+        for step in 1..=60 {
+            rt.frame(f64::from(step) * 0.016);
+            if rt.presented("theme-noir").is_none() {
+                break;
+            }
+        }
+        assert!(rt.presented("nav-overview").is_some());
+        assert!(rt.presented("nav-sessions").is_some());
+        assert!(
+            rt.presented("theme-noir").is_none(),
+            "theme cards hide in the rail"
+        );
+        assert!(rt.presented("theme-cycle").is_some());
+        rt.click("nav-sessions");
+        assert_eq!(rt.state.tab, Tab::Sessions);
+        rt.click("theme-cycle");
+        assert_eq!(rt.state.theme, ThemeId::Noir);
+        rt.click("sidebar-toggle");
+        assert!(rt.state.sidebar_open);
+        rt.frame(0.032);
+        assert!(rt.presented("theme-noir").is_some());
+    }
+
+    #[test]
+    fn nav_clicks_swap_the_active_tab() {
+        let (app, _jobs, _msgs) = test_app(fixture(30, 7152));
+        let mut rt = Runtime::new(app, view, (1280.0, 1200.0), env());
         rt.frame(0.0);
         for (key, tab, marker) in [
             ("nav-agents", Tab::Agents, "tab-agents"),
@@ -2192,6 +3270,13 @@ mod tests {
             rt.frame(0.016);
             assert!(rt.presented(marker).is_some(), "{marker} missing on {key}");
         }
+        rt.click("nav-tools");
+        rt.frame(0.032);
+        assert!(rt.presented("tools-full").is_some());
+        rt.click("nav-overview");
+        rt.frame(0.048);
+        rt.click("sessions-all");
+        assert_eq!(rt.state.tab, Tab::Sessions);
     }
 
     #[test]
@@ -2231,12 +3316,8 @@ mod tests {
             }) => {}
             _ => panic!("expected an incremental 30-day scan"),
         }
-        msgs.send(Msg::Scanned(ScanInfo {
-            files_seen: 52,
-            inserted: 3,
-            duration_ms: 42,
-        }))
-        .unwrap();
+        rt.frame(0.016);
+        msgs.send(Msg::Scanned(ScanInfo { inserted: 3 })).unwrap();
         assert!(rt.state.drain());
         assert!(!rt.state.scanning);
         assert_eq!(rt.state.scan.as_ref().unwrap().inserted, 3);
@@ -2258,6 +3339,33 @@ mod tests {
         assert!(rt.presented("chart-daily").is_some());
         rt.click("metric-tokens");
         assert_eq!(rt.state.metric, Metric::Tokens);
+    }
+
+    #[test]
+    fn today_hero_reads_todays_bucket() {
+        let r = fixture(30, 10);
+        let (today, yday) = today_stats(&r);
+        assert_eq!(today.tokens, 12_000_000);
+        assert_eq!(today.cost_micros, 1_200_000);
+        assert_eq!(yday.map(|d| d.tokens), Some(13_500_000));
+    }
+
+    #[test]
+    fn date_range_is_friendly() {
+        assert_eq!(
+            friendly_range("2026-11-29", "2026-12-28"),
+            "Nov 29 – Dec 28, 2026"
+        );
+        assert_eq!(
+            friendly_range("2026-12-22", "2026-12-28"),
+            "Dec 22 – 28, 2026"
+        );
+        assert_eq!(friendly_range("2026-12-28", "2026-12-28"), "Dec 28, 2026");
+        assert_eq!(
+            friendly_range("2025-12-20", "2026-01-03"),
+            "Dec 20, 2025 – Jan 3, 2026"
+        );
+        assert_eq!(friendly_range("bad", "also"), "bad – also");
     }
 
     #[test]
@@ -2293,8 +3401,5 @@ mod tests {
         let (t, c) = delta_chip(delta(4169.7, 100.0), false, &w);
         assert_eq!(t, "41.7x");
         assert_eq!(c, w.info);
-        assert_eq!(fmt_tokens_axis(200_000_000.0), "200M");
-        assert_eq!(fmt_tokens_axis(12_500_000.0), "12.5M");
-        assert_eq!(fmt_tokens_axis(0.0), "0");
     }
 }
