@@ -15,7 +15,7 @@ use icons as ic;
 use marks::Marks;
 use rune::{
     Align, AppSpec, Color, Cursor, Cx, El, Gradient, Icon, Image, LoopSpec, ScrollSpec, Shadow,
-    Spring, SurfaceFit, TextStyle, Tx, Waker, col, el, icon as svg_icon, row, text,
+    SurfaceFit, TextStyle, Tx, Waker, col, el, icon as svg_icon, row, text,
 };
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::Path;
@@ -29,6 +29,10 @@ use wt_store::{Store, default_db_path, pricing_cache_path};
 const PERIODS: [u32; 3] = [7, 30, 90];
 const SIDEBAR_W: f32 = 232.0;
 const RAIL_W: f32 = 68.0;
+/// Height of the app-drawn titlebar; matches the `Titlebar` handed to Rune.
+const BAR_H: f32 = 56.0;
+/// macOS traffic-light close button origin inside the titlebar.
+const TRAFFIC: (f32, f32) = (18.0, (BAR_H - 14.0) / 2.0);
 
 static FONT_FILES: &[&[u8]] = &[
     include_bytes!("../assets/fonts/Geist-Regular.ttf"),
@@ -663,11 +667,12 @@ fn st_mono(size: f32, weight: f32) -> TextStyle {
 }
 
 fn dark_shadow(p: &Pal) -> Shadow {
+    // Kept modest: every card's shadow is a blur pass while content scrolls.
     Shadow {
         x: 0.0,
-        y: 12.0,
-        blur: 28.0,
-        spread: -14.0,
+        y: 10.0,
+        blur: 20.0,
+        spread: -10.0,
         color: p.shadow,
         inset: false,
     }
@@ -695,8 +700,9 @@ fn glow_shadow(color: Color, y: f32, blur: f32, spread: f32) -> Shadow {
     }
 }
 
-/// Glass card base: deep fill, a soft corner spotlight in `tint`, top-lit rim,
-/// resting elevation and a quiet hover rim.
+/// Glass card base: deep fill, a soft corner spotlight in `tint`, top-lit rim and
+/// resting elevation. Deliberately no motion or hover animation here: cards are
+/// static surfaces, and animating them on pointer move repaints every blur pass.
 fn glass(radius: f32, tint: Color, p: &Pal) -> El {
     col()
         .radius(radius)
@@ -713,8 +719,6 @@ fn glass(radius: f32, tint: Color, p: &Pal) -> El {
         .border_gradient(1.0, p.border_hi.alpha(0.9), p.border_soft)
         .box_shadow(dark_shadow(p))
         .box_shadow(top_sheen(p))
-        .motion(Spring::new(0.34, 0.2))
-        .hover_border(p.border_hi)
 }
 
 fn card(key: &'static str, tint: Color, p: &Pal) -> El {
@@ -802,8 +806,7 @@ fn mark_tile(img: Option<&Image>, label: &str, tint: Color, size: f32, p: &Pal) 
         .center()
         .fill(p.card)
         .linear_gradient(PI, [(0.0, p.raised), (1.0, p.card_lo)])
-        .border(1.0, p.border)
-        .box_shadow(glow_shadow(tint.alpha(0.32), 4.0, 10.0, -3.0));
+        .border(1.0, p.border);
     match img {
         Some(im) => {
             let inset = (size * 0.2).max(3.0);
@@ -850,8 +853,7 @@ fn flex_bar(share: f64, tint: Color, p: &Pal, h: f32) -> El {
                         (0.55, tint),
                         (1.0, p.text.alpha(0.85)),
                     ],
-                )
-                .box_shadow(glow_shadow(tint.alpha(0.45), 0.0, 8.0, 0.0)),
+                ),
         );
     }
     if s < 1.0 {
@@ -879,19 +881,16 @@ fn vertical_bar(h: f32, top_r: f32, highlight: bool, empty: bool, p: &Pal) -> El
                     (1.0, p.primary_lo.alpha(0.9)),
                 ],
             )
-            .box_shadow(glow_shadow(p.glow.alpha(0.8), 0.0, 14.0, 0.0));
+            .box_shadow(glow_shadow(p.glow.alpha(0.75), 0.0, 10.0, 0.0));
     } else {
-        b = b
-            .fill(p.bar)
-            .linear_gradient(
-                PI,
-                [
-                    (0.0, p.bar_hi.alpha(0.95)),
-                    (0.45, p.bar.alpha(0.9)),
-                    (1.0, p.bar_lo.alpha(0.75)),
-                ],
-            )
-            .hover_brightness(1.25);
+        b = b.fill(p.bar).linear_gradient(
+            PI,
+            [
+                (0.0, p.bar_hi.alpha(0.95)),
+                (0.45, p.bar.alpha(0.9)),
+                (1.0, p.bar_lo.alpha(0.75)),
+            ],
+        );
     }
     b
 }
@@ -907,43 +906,12 @@ fn logo_el(s: &App, size: f32, p: &Pal) -> El {
     };
     e.role("img")
         .label("Widetok logo")
-        .box_shadow(glow_shadow(p.glow.alpha(0.55), 6.0, 18.0, -4.0))
+        .box_shadow(glow_shadow(p.glow.alpha(0.45), 4.0, 12.0, -3.0))
 }
 
 // ---------------------------------------------------------------------------
 // Sidebar
 // ---------------------------------------------------------------------------
-
-fn brand(s: &App, p: &Pal, open: bool) -> El {
-    if !open {
-        return row().w_full().justify_center().child(logo_el(s, 36.0, p));
-    }
-    row()
-        .w_full()
-        .items_center()
-        .gap(11.0)
-        .child(logo_el(s, 36.0, p))
-        .child(
-            col()
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text("Widetok")
-                        .font(TextStyle::new(17.0, 600.0).tracking(-0.35))
-                        .text_gradient(Gradient::linear(
-                            FRAC_PI_2,
-                            [(0.0, p.text), (0.55, p.text), (1.0, p.primary_hi)],
-                        ))
-                        .single_line(),
-                )
-                .child(
-                    text("USAGE LEDGER")
-                        .font(TextStyle::new(8.5, 600.0).tracking(1.6))
-                        .color(p.text_muted)
-                        .single_line(),
-                ),
-        )
-}
 
 fn nav_item(tab: Tab, active: bool, open: bool, p: &Pal) -> El {
     let mut item = row()
@@ -1121,14 +1089,13 @@ fn sidebar_el(s: &App, p: &Pal) -> El {
     if !open {
         bar = bar.items_center();
     }
-    bar = bar.child(brand(s, p, open));
     if open {
         bar = bar
-            .child(el().h(26.0))
+            .child(el().h(8.0))
             .child(row().w_full().px(10.0).child(section_label("WORKSPACE", p)))
-            .child(el().h(9.0));
+            .child(el().h(10.0));
     } else {
-        bar = bar.child(el().h(22.0));
+        bar = bar.child(el().h(10.0));
     }
     let mut nav = col().w_full().gap(4.0);
     if !open {
@@ -1161,7 +1128,7 @@ fn sidebar_el(s: &App, p: &Pal) -> El {
 }
 
 // ---------------------------------------------------------------------------
-// Top bar
+// Title bar (app-drawn window chrome + toolbar)
 // ---------------------------------------------------------------------------
 
 fn sidebar_toggle(open: bool, p: &Pal) -> El {
@@ -1278,7 +1245,11 @@ fn scan_button(s: &App, p: &Pal) -> El {
     }
 }
 
-fn topbar_el(s: &App, p: &Pal) -> El {
+/// The Rune-drawn window titlebar: one integrated strip like OpenCode Infinite's
+/// tab bar. The OS caption buttons are overlaid by Rune at the trailing edge
+/// (Windows) or traffic lights at the leading edge (macOS), so the editable
+/// content is padded clear of `leading`/`trailing`. The band drags the window.
+fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32) -> El {
     let current = s.report.as_ref().filter(|r| r.days == s.period);
     let caption = match current {
         Some(r) => friendly_range(&r.from_day, &r.to_day),
@@ -1294,38 +1265,64 @@ fn topbar_el(s: &App, p: &Pal) -> El {
     {
         right = right.child(pill(&format!("+{} new", info.inserted), p.positive));
     }
-    row()
-        .w_full()
-        .h(74.0)
-        .px(24.0)
-        .gap(14.0)
+    let tab = row()
+        .h(34.0)
+        .px(10.0)
+        .gap(8.0)
         .items_center()
-        .justify_between()
-        .child(
-            row()
-                .gap(12.0)
-                .items_center()
-                .grow(1.0)
-                .min_w(0.0)
-                .child(sidebar_toggle(s.sidebar_open, p))
-                .child(
-                    col()
-                        .gap(2.0)
-                        .min_w(0.0)
-                        .child(
-                            text(s.tab.title())
-                                .font(TextStyle::new(20.0, 600.0).tracking(-0.45))
-                                .color(p.text)
-                                .single_line(),
-                        )
-                        .child(
-                            text(caption)
-                                .font(TextStyle::new(12.0, 400.0))
-                                .color(p.text_secondary)
-                                .single_line(),
-                        ),
-                ),
+        .radius(11.0)
+        .fill(p.card)
+        .linear_gradient(
+            PI,
+            [
+                (0.0, p.raised.alpha(0.95)),
+                (0.55, p.card.alpha(0.95)),
+                (1.0, p.card_lo.alpha(0.95)),
+            ],
         )
+        .border(1.0, p.border)
+        .box_shadow(glow_shadow(p.shadow.alpha(0.7), 3.0, 10.0, -3.0))
+        .child(logo_el(s, 20.0, p))
+        .child(
+            text("Widetok")
+                .font(TextStyle::new(13.0, 600.0).tracking(-0.2))
+                .color(p.text)
+                .single_line(),
+        )
+        .child(el().w(1.0).h(14.0).fill(p.border))
+        .child(
+            text(s.tab.title())
+                .font(TextStyle::new(12.5, 500.0))
+                .color(p.text_secondary)
+                .single_line(),
+        );
+    row()
+        .key("titlebar")
+        .w_full()
+        .h(BAR_H)
+        .pl(leading)
+        .pr(trailing)
+        .gap(12.0)
+        .items_center()
+        .fill(p.surface)
+        .linear_gradient(
+            PI,
+            [
+                (0.0, p.bg_soft.alpha(0.95)),
+                (0.5, p.surface),
+                (1.0, p.surface),
+            ],
+        )
+        .window_drag_thresholded()
+        .child(sidebar_toggle(s.sidebar_open, p))
+        .child(tab)
+        .child(
+            text(caption)
+                .font(TextStyle::new(12.0, 400.0))
+                .color(p.text_secondary)
+                .single_line(),
+        )
+        .child(el().grow(1.0))
         .child(
             right
                 .child(
@@ -1421,8 +1418,7 @@ fn today_hero(r: &Report, p: &Pal) -> El {
                     el().size(6.0, 6.0)
                         .radius(3.0)
                         .fill(p.positive)
-                        .box_shadow(glow_shadow(p.positive.alpha(0.8), 0.0, 8.0, 1.0))
-                        .looping(LoopSpec::opacity(2.4, 0.0, 0.35, 1.0)),
+                        .box_shadow(glow_shadow(p.positive.alpha(0.8), 0.0, 8.0, 1.0)),
                 )
                 .child(section_label("TOKENS USED TODAY", p))
                 .child(
@@ -1539,7 +1535,7 @@ fn today_hero(r: &Report, p: &Pal) -> El {
                     PI,
                     [(0.0, p.primary_hi), (0.5, p.primary), (1.0, p.primary_lo)],
                 )
-                .box_shadow(glow_shadow(p.glow.alpha(0.75), 0.0, 12.0, 0.0))
+                .box_shadow(glow_shadow(p.glow.alpha(0.7), 0.0, 8.0, 0.0))
         } else {
             el().grow(1.0)
                 .min_w(0.0)
@@ -1600,7 +1596,7 @@ fn today_hero(r: &Report, p: &Pal) -> El {
             ],
         )
         .border_gradient(1.0, p.primary_hi.alpha(0.55), p.border_soft)
-        .box_shadow(glow_shadow(p.glow.alpha(0.42), 12.0, 46.0, -12.0))
+        .box_shadow(glow_shadow(p.glow.alpha(0.42), 10.0, 30.0, -10.0))
         .child(
             row()
                 .w_full()
@@ -2401,7 +2397,7 @@ fn tab_hero(
             ],
         )
         .border_gradient(1.0, tint.alpha(0.5), p.border_soft)
-        .box_shadow(glow_shadow(tint.alpha(0.25), 12.0, 40.0, -14.0))
+        .box_shadow(glow_shadow(tint.alpha(0.25), 10.0, 26.0, -12.0))
         .child(
             row()
                 .w_full()
@@ -2938,19 +2934,30 @@ fn content_el(s: &App, p: &Pal) -> El {
         .child(body)
 }
 
-fn view(s: &App, _cx: &mut Cx<App>) -> El {
+fn view(s: &App, cx: &mut Cx<App>) -> El {
     let p = s.theme.pal();
+    let insets = cx.chrome_insets();
+    // Clear the OS-drawn caption buttons (Windows, trailing) or traffic lights (macOS, leading).
+    let leading = if insets.leading > 0.0 {
+        insets.leading + 8.0
+    } else {
+        14.0
+    };
+    let trailing = if insets.trailing > 0.0 {
+        insets.trailing + 8.0
+    } else {
+        14.0
+    };
     let main = col()
         .grow(1.0)
         .min_w(0.0)
+        .min_h(0.0)
         .h_full()
         .fill(p.bg)
         .linear_gradient(
             PI,
             [(0.0, p.bg_soft.alpha(0.95)), (0.26, p.bg), (1.0, p.bg)],
         )
-        .child(topbar_el(s, &p))
-        .child(hairline(&p))
         .child(
             col()
                 .key("content-scroll")
@@ -2960,16 +2967,23 @@ fn view(s: &App, _cx: &mut Cx<App>) -> El {
                 .scroll(ScrollSpec::default())
                 .child(content_el(s, &p)),
         );
-    row()
+    col()
         .key("app")
         .w_full()
         .h_full()
         .fill(p.bg)
-        .items_stretch()
-        .motion(Spring::new(0.32, 0.15))
-        .child(sidebar_el(s, &p))
-        .child(el().w(1.0).h_full().fill(p.border_soft))
-        .child(main)
+        .child(titlebar_el(s, &p, leading, trailing))
+        .child(hairline(&p))
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .items_stretch()
+                .child(sidebar_el(s, &p))
+                .child(el().w(1.0).h_full().fill(p.border_soft))
+                .child(main),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -3019,7 +3033,7 @@ fn main() {
     if let Some(png) = app_icon_png() {
         let _ = rune::set_app_icon(png);
     }
-    rune::run(AppSpec::<App> {
+    let spec = AppSpec::<App> {
         fonts: FONT_FILES,
         families: FONT_FAMILIES,
         scenes: &[
@@ -3036,7 +3050,18 @@ fn main() {
         setup: Some(setup),
         poll: Some(poll),
         ..AppSpec::new("Widetok", (1280.0, 860.0), init, view)
-    });
+    };
+    // App-drawn titlebar: Rune keeps native resize/Aero Snap/window menu, and draws
+    // the OS caption buttons over the trailing edge (Windows) or traffic lights (macOS).
+    rune::App::new(spec)
+        .titlebar(rune::Titlebar::new(BAR_H).traffic_lights(TRAFFIC.0, TRAFFIC.1))
+        .chrome(rune::Chrome {
+            full_size_content: true,
+            traffic_lights: Some(TRAFFIC),
+            drag_regions: true,
+        })
+        .color_scheme(rune::ColorScheme::Dark)
+        .run();
 }
 
 // ---------------------------------------------------------------------------
