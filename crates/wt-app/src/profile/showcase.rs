@@ -153,7 +153,7 @@ fn finish_at(profile: &mut Profile, remove: bool, path: &Path) -> Result<(), Str
         None if id.projects.len() < 3 => id.projects.push(draft.project()?),
         None => return Err("Remove a project to make room for another.".into()),
     }
-    save(path, &id)?;
+    save(path, &id, &["projects"])?;
     profile.identity = id;
     profile.project = None;
     Ok(())
@@ -169,7 +169,7 @@ fn thumbnail(image: Option<&Image>, p: &Pal) -> El {
     }
 }
 
-pub(super) fn editor(draft: &Draft, p: &Pal) -> El {
+pub(super) fn editor(draft: &Draft, synced: bool, p: &Pal) -> El {
     let mut actions = row()
         .gap(10.0)
         .child(primary(
@@ -240,7 +240,11 @@ pub(super) fn editor(draft: &Draft, p: &Pal) -> El {
             } else {
                 "Add project"
             },
-            "Saved on this device",
+            if synced {
+                "Syncs with your paired devices"
+            } else {
+                "Saved on this device"
+            },
             p,
         ))
         .child(

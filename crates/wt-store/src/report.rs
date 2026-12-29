@@ -40,6 +40,18 @@ pub struct ToolRow {
     pub cost_micros: i64,
 }
 
+/// Tokens and cost of turns that used a skill, counted once per turn and skill.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SkillRow {
+    pub name: String,
+    pub calls: u64,
+    pub turns: u64,
+    pub tokens: u64,
+    pub cost_micros: i64,
+    pub unpriced_turns: u64,
+    pub last_used_ms: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DayPoint {
     pub day: String,
@@ -145,6 +157,10 @@ pub struct Report {
     pub projects: Vec<Row>,
     pub devices: Vec<DeviceRow>,
     pub tools: Vec<ToolRow>,
+    #[serde(default)]
+    pub skills: Vec<SkillRow>,
+    #[serde(skip)]
+    pub calendar: Vec<DayPoint>,
     pub daily: Vec<DayPoint>,
     pub sessions: Vec<SessionRow>,
     #[serde(default)]
@@ -364,7 +380,13 @@ impl Store {
         let [agents, models, projects] = self.rankings(&filter, from_ms, now + 1, t.tokens)?;
         let devices = self.devices_breakdown(&filter, from_ms, now + 1, t.tokens)?;
         let tools = self.top_tools(&filter, from_ms, now + 1, 12)?;
-        let daily = self.daily(first, days, &filter, from_ms, now + 1)?;
+        let skills = self.skills(&filter, from_ms, now + 1)?;
+        // The headline needs a complete current and previous month, even on a 7-day report.
+        let history = days.max(62);
+        let start = today - Days::new(u64::from(history - 1));
+        let mut calendar = self.daily(start, history, &filter, start_of_day(start)?, now + 1)?;
+        let daily = calendar[calendar.len() - days as usize..].to_vec();
+        calendar.drain(..calendar.len() - 62);
         let sessions = self.session_rows(&filter, from_ms, now + 1, "", 0, false)?;
         let facets = self.facets(from_ms, now + 1)?;
 
@@ -382,6 +404,8 @@ impl Store {
             projects,
             devices,
             tools,
+            skills,
+            calendar,
             daily,
             session_count: sessions.total,
             sessions: sessions.rows,
@@ -486,6 +510,35 @@ impl Store {
                 calls: r.get(3)?,
                 turns: r.get(4)?,
                 cost_micros: r.get(5)?,
+            })
+        })
+    }
+
+    fn skills(&self, filter: &Filter, from_ms: i64, to_ms: i64) -> Result<Vec<SkillRow>, String> {
+        let mut values = Vec::new();
+        let clause = scope("u", filter, from_ms, to_ms, &mut values);
+        let sql = format!(
+            "WITH invocations AS (
+                SELECT u.id, CASE WHEN t.kind = 'tool' OR lower(trim(t.name)) IN ('', 'unknown')
+                    THEN '' ELSE trim(t.name) END AS skill, SUM(t.count) AS calls,
+                    {TOKEN_SUM} AS tokens, u.cost_micros, u.cost_source, u.ts_ms
+                FROM turn_tools t JOIN usage u ON u.id = t.usage_id
+                WHERE {clause} AND (t.kind = 'skill' OR (t.kind = 'tool' AND lower(t.name) = 'skill'))
+                GROUP BY u.id, skill
+            )
+            SELECT skill, SUM(calls), COUNT(*), SUM(tokens), SUM(cost_micros),
+                   SUM(cost_source = 'unpriced'), MAX(ts_ms)
+            FROM invocations GROUP BY skill ORDER BY 2 DESC, 1"
+        );
+        query_rows(self, &sql, &values, |r| {
+            Ok(SkillRow {
+                name: r.get(0)?,
+                calls: r.get(1)?,
+                turns: r.get(2)?,
+                tokens: r.get(3)?,
+                cost_micros: r.get(4)?,
+                unpriced_turns: r.get(5)?,
+                last_used_ms: r.get(6)?,
             })
         })
     }
@@ -595,19 +648,18 @@ impl Store {
             )
         };
         let tools = top("t.kind != 'skill' AND NOT (t.kind = 'tool' AND lower(t.name) = 'skill')")?;
-        let skills = top("t.kind = 'skill' AND lower(trim(t.name)) NOT IN ('', 'unknown')")?;
-        let unnamed_skills = self
-            .conn()
-            .query_row(
-                &format!(
-            "SELECT COALESCE(SUM(t.count),0) FROM turn_tools t JOIN usage u ON u.id = t.usage_id
-             WHERE {clause} AND ((t.kind = 'skill' AND lower(trim(t.name)) IN ('', 'unknown'))
-             OR (t.kind = 'tool' AND lower(t.name) = 'skill'))"
-        ),
-                params_from_iter(&values),
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
+        let rows = self.skills(&filter, i64::MIN, end)?;
+        let unnamed_skills = rows
+            .iter()
+            .filter(|r| r.name.is_empty())
+            .map(|r| r.calls)
+            .sum();
+        let skills = rows
+            .into_iter()
+            .filter(|r| !r.name.is_empty())
+            .take(5)
+            .map(|r| (r.name, r.calls))
+            .collect();
         snapshot.commit().map_err(|e| e.to_string())?;
         Ok(ProfileStats {
             totals,
@@ -832,6 +884,47 @@ mod tests {
         let report = store.report(1).unwrap();
         assert_eq!(report.totals.unpriced_calls, 0);
         assert_eq!(report.totals.cost_micros, 5_000);
+    }
+
+    #[test]
+    fn skill_totals_count_each_turn_once_and_calendar_ignores_the_short_window() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let day = Local::now().date_naive();
+        let mut a = rec("a", "codex", "project", "model", start_of_day(day).unwrap());
+        let skill = wt_core::ToolUse::classify("Skill", Some("docs"));
+        a.tools = vec![
+            skill.clone(),
+            skill,
+            wt_core::ToolUse::classify("Skill", Some("review")),
+        ];
+        let b = rec(
+            "b",
+            "codex",
+            "project",
+            "model",
+            start_of_day(day - Days::new(15)).unwrap(),
+        );
+        store
+            .apply_records("codex", &[a, b], &Pricing::bundled())
+            .unwrap();
+        let report = store.report(7).unwrap();
+        assert_eq!(report.daily.len(), 7);
+        assert_eq!(report.calendar.len(), 62);
+        assert_eq!(report.calendar.iter().map(|d| d.calls).sum::<u64>(), 2);
+        assert_eq!(report.skills[0].name, "docs");
+        assert_eq!(
+            (
+                report.skills[0].calls,
+                report.skills[0].turns,
+                report.skills[0].tokens,
+                report.skills[0].cost_micros
+            ),
+            (2, 1, 1100, 2000)
+        );
+        assert_eq!(report.skills[1].tokens, 1100);
+        let mut q = Query::days(7);
+        q.agent = Some("other".into());
+        assert!(store.report_query(&q).unwrap().skills.is_empty());
     }
 
     #[test]

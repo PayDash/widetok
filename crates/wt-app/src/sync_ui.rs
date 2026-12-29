@@ -464,12 +464,19 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                 .gap(28.0)
                 .flex_wrap()
                 .child(
-                    col().gap(3.0).child(section_label("THIS DEVICE", p)).child(
-                        text(local_name)
-                            .font(TextStyle::new(13.0, 600.0))
-                            .color(p.text)
-                            .single_line(),
-                    ),
+                    col()
+                        .gap(3.0)
+                        .child(
+                            text("Local device")
+                                .font(st_caption())
+                                .color(p.text_secondary),
+                        )
+                        .child(
+                            text(local_name)
+                                .font(TextStyle::new(13.0, 600.0))
+                                .color(p.text)
+                                .single_line(),
+                        ),
                 )
                 .child(
                     col().gap(3.0).child(section_label("VAULT ID", p)).child(
@@ -631,7 +638,7 @@ fn sync_devices_card(report: Option<&Report>, p: &Pal) -> El {
         .gap(10.0)
         .child(card_header(
             "Devices on this vault",
-            "Token totals for the selected period. Updates on its own after each sync.",
+            "Your profile and Showcase sync with usage. Each computer needs the updated app.",
             p,
         ));
     let devices: &[DeviceInfo] = report.map(|r| r.facets.devices.as_slice()).unwrap_or(&[]);
@@ -652,7 +659,7 @@ fn sync_devices_card(report: Option<&Report>, p: &Pal) -> El {
         };
         let usage = report.and_then(|r| r.devices.iter().find(|u| u.device_id == d.device_id));
         let seen = if d.is_local {
-            "This computer".to_string()
+            "Local".to_string()
         } else {
             format!("Last synced {}", fmt_when(d.last_seen_ms))
         };
@@ -678,11 +685,7 @@ fn sync_devices_card(report: Option<&Report>, p: &Pal) -> El {
                                         .color(p.text)
                                         .single_line(),
                                 )
-                                .child(if d.is_local {
-                                    pill("THIS DEVICE", p.primary)
-                                } else {
-                                    pill(&d.platform, tint)
-                                }),
+                                .child(pill(&d.platform, tint)),
                         )
                         .child(
                             text(seen)

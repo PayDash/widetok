@@ -12,6 +12,7 @@ mod loading;
 mod marks;
 mod profile;
 mod sessions;
+mod skills;
 mod sync_ui;
 mod theme;
 mod worker;
@@ -71,13 +72,14 @@ enum Tab {
     Projects,
     Devices,
     Tools,
+    Skills,
     Sessions,
     Allowances,
     Sync,
 }
 
 impl Tab {
-    const ALL: [Tab; 10] = [
+    const ALL: [Tab; 11] = [
         Tab::Overview,
         Tab::Profile,
         Tab::Agents,
@@ -85,6 +87,7 @@ impl Tab {
         Tab::Projects,
         Tab::Devices,
         Tab::Tools,
+        Tab::Skills,
         Tab::Sessions,
         Tab::Allowances,
         Tab::Sync,
@@ -99,6 +102,7 @@ impl Tab {
             Tab::Projects => "projects",
             Tab::Devices => "devices",
             Tab::Tools => "tools",
+            Tab::Skills => "skills",
             Tab::Sessions => "sessions",
             Tab::Allowances => "allowances",
             Tab::Sync => "sync",
@@ -114,6 +118,7 @@ impl Tab {
             Tab::Projects => "Projects",
             Tab::Devices => "Devices",
             Tab::Tools => "Tools",
+            Tab::Skills => "Skills",
             Tab::Sessions => "Sessions",
             Tab::Allowances => "Allowances",
             Tab::Sync => "Sync",
@@ -129,6 +134,7 @@ impl Tab {
             Tab::Projects => &ic::PROJECTS,
             Tab::Devices => &ic::DEVICES,
             Tab::Tools => &ic::TOOLS,
+            Tab::Skills => &ic::SKILL,
             Tab::Sessions => &ic::SESSIONS,
             Tab::Allowances => &ic::TOKENS,
             Tab::Sync => &ic::SYNC,
@@ -238,6 +244,8 @@ struct App {
     tab: Tab,
     period: u32,
     metric: Metric,
+    headline: Headline,
+    skill_sort: skills::Sort,
     filter_device: Option<String>,
     filter_agent: Option<String>,
     theme: ThemeId,
@@ -281,8 +289,16 @@ impl App {
     fn query(&self) -> Query {
         Query {
             days: self.period,
-            device: self.filter_device.clone(),
-            agent: self.filter_agent.clone(),
+            device: if self.tab == Tab::Devices {
+                None
+            } else {
+                self.filter_device.clone()
+            },
+            agent: if self.tab == Tab::Devices {
+                None
+            } else {
+                self.filter_agent.clone()
+            },
         }
     }
 
@@ -295,11 +311,15 @@ impl App {
     }
 
     fn select_tab(&mut self, tab: Tab) {
+        let previous = self.query();
         self.tab = tab;
+        if self.query() != previous {
+            self.reload();
+        }
         if tab == Tab::Profile {
             self.load_profile();
         }
-        if tab == Tab::Sessions {
+        if tab == Tab::Sessions && !self.loading {
             self.load_sessions(0);
         }
     }
@@ -602,6 +622,9 @@ impl App {
                                 self.recent_reports.clear();
                                 self.profile.recent.clear();
                             }
+                            if update.outcome.as_ref().is_some_and(|o| o.profile_changed) {
+                                self.profile.pending_identity = true;
+                            }
                             self.sync_last = update.outcome;
                             self.sync_error = update.error;
                             if !had && self.sync.is_some() {
@@ -695,6 +718,8 @@ fn init() -> App {
         tab: Tab::Overview,
         period: 30,
         metric: Metric::Tokens,
+        headline: Headline::Today,
+        skill_sort: skills::Sort::Calls,
         filter_device: None,
         filter_agent: None,
         theme,
@@ -778,6 +803,7 @@ fn setup(s: &mut App, waker: Waker) {
 
 fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     let mut changed = s.drain();
+    changed |= s.profile.refresh_identity(&s.marks);
     changed |= loading::expire(&mut s.loading_since, tx);
     if loading::expire(&mut s.profile.loading_since, tx) {
         s.profile.stats = None;
@@ -908,19 +934,46 @@ fn friendly_range(from: &str, to: &str) -> String {
     }
 }
 
-/// Today's usage bucket and yesterday's, from the report's daily series.
-fn today_stats(r: &Report) -> (DayPoint, Option<DayPoint>) {
-    let now = Local::now().date_naive();
-    let today = now.to_string();
-    let yday = (now - chrono::Days::new(1)).to_string();
-    let cur = r
-        .daily
-        .iter()
-        .find(|d| d.day == today)
-        .cloned()
-        .unwrap_or_default();
-    let prev = r.daily.iter().find(|d| d.day == yday).cloned();
-    (cur, prev)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Headline {
+    Today,
+    Week,
+    Month,
+}
+
+impl Headline {
+    fn range(self, end: NaiveDate) -> (NaiveDate, NaiveDate) {
+        let start = match self {
+            Self::Today => end,
+            Self::Week => end - chrono::Days::new(end.weekday().num_days_from_monday().into()),
+            Self::Month => end.with_day(1).unwrap(),
+        };
+        let previous = match self {
+            Self::Today => start - chrono::Days::new(1),
+            Self::Week => start - chrono::Days::new(7),
+            Self::Month => start - chrono::Months::new(1),
+        };
+        (start, previous)
+    }
+
+    fn totals(self, r: &Report, end: NaiveDate) -> (DayPoint, u64) {
+        let (start, previous) = self.range(end);
+        let mut current = DayPoint::default();
+        let mut prev_tokens = 0;
+        for day in &r.calendar {
+            let Ok(date) = day.day.parse::<NaiveDate>() else {
+                continue;
+            };
+            if date >= start && date <= end {
+                current.tokens += day.tokens;
+                current.cost_micros += day.cost_micros;
+                current.calls += day.calls;
+            } else if date >= previous && date < start {
+                prev_tokens += day.tokens;
+            }
+        }
+        (current, prev_tokens)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1505,7 +1558,11 @@ fn sidebar_el(s: &App, p: &Pal, narrow: bool) -> El {
     } else {
         bar = bar.child(el().h(10.0));
     }
-    let mut nav = col().w_full().gap(4.0);
+    let mut nav = col()
+        .w_full()
+        .gap(4.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default());
     if !open {
         nav = nav.items_center();
     }
@@ -1699,7 +1756,7 @@ fn filter_bar_el(s: &App, p: &Pal) -> El {
         let tone = if d.is_local { p.primary } else { p.positive };
         dev_group = dev_group.child(filter_chip(
             format!("filter-device-{}", d.device_id),
-            device_label(d, true),
+            d.name.clone(),
             active,
             tone,
             move |s, _| s.set_filter_device(Some(id.clone())),
@@ -1856,14 +1913,7 @@ fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32, narrow: bool) -> E
         .and_then(|info| info.completed_ms)
         .map(|ts| format!("Scanned {}", fmt_clock(ts)))
         .unwrap_or_default();
-    let mut right = row().key("titlebar-actions").gap(12.0).items_center();
-    if let Some(info) = &s.scan
-        && info.inserted > 0
-        && !narrow
-    {
-        right =
-            right.child(pill(&format!("+{} new", info.inserted), p.positive).key("scan-result"));
-    }
+    let right = row().key("titlebar-actions").gap(12.0).items_center();
     let tab = row()
         .h(34.0)
         .px(10.0)
@@ -2019,75 +2069,72 @@ fn entries_projects(r: &Report, p: &Pal) -> Vec<Entry> {
 
 fn entries_devices(r: &Report, p: &Pal) -> Vec<Entry> {
     let palette = [p.positive, p.violet, p.cyan, p.warning];
-    r.devices
+    let mut entries: Vec<_> = r
+        .facets
+        .devices
         .iter()
         .enumerate()
-        .map(|(i, d)| Entry {
-            name: if d.is_local {
-                format!("{} (this device)", d.name)
-            } else {
-                d.name.clone()
-            },
-            mark_id: "",
-            fallback: &ic::DEVICES,
-            tint: if d.is_local {
-                p.primary
-            } else {
-                palette[i % palette.len()]
-            },
-            tokens: d.tokens,
-            cost_micros: d.cost_micros,
-            calls: d.calls,
-            share: d.share,
-        })
-        .collect()
-}
-
-fn device_label(d: &DeviceInfo, compact: bool) -> String {
-    if d.is_local {
-        if compact {
-            if cfg!(target_os = "macos") {
-                "This Mac".to_string()
-            } else {
-                "This PC".to_string()
+        .map(|(i, d)| {
+            let usage = r.devices.iter().find(|row| row.device_id == d.device_id);
+            Entry {
+                name: format!("{} · {}", d.name, d.platform),
+                mark_id: "",
+                fallback: &ic::DEVICES,
+                tint: if d.is_local {
+                    p.primary
+                } else {
+                    palette[i % palette.len()]
+                },
+                tokens: usage.map_or(0, |row| row.tokens),
+                cost_micros: usage.map_or(0, |row| row.cost_micros),
+                calls: usage.map_or(0, |row| row.calls),
+                share: usage.map_or(0.0, |row| row.share),
             }
-        } else {
-            format!("{} (this device)", d.name)
-        }
-    } else {
-        d.name.clone()
-    }
+        })
+        .collect();
+    entries.sort_by_key(|row| std::cmp::Reverse(row.tokens));
+    entries
 }
 
-fn today_hero(r: &Report, p: &Pal, narrow: bool) -> El {
-    let today_name = today_key();
-    let (today, yday) = today_stats(r);
-    let prev_tokens = yday.as_ref().map(|y| y.tokens as f64).unwrap_or(0.0);
-    let (dt, dc) = delta_chip(delta(today.tokens as f64, prev_tokens), false, p);
-
+fn today_hero(r: &Report, period: Headline, p: &Pal, narrow: bool) -> El {
+    let end = r
+        .to_day
+        .parse::<NaiveDate>()
+        .unwrap_or_else(|_| Local::now().date_naive());
+    let today_name = end.to_string();
+    let (start, _) = period.range(end);
+    let (today, prev_tokens) = period.totals(r, end);
+    let (dt, dc) = delta_chip(delta(today.tokens as f64, prev_tokens as f64), false, p);
+    let mut choices = row().items_center().gap(4.0).flex_wrap().child(
+        el().size(6.0, 6.0)
+            .radius(3.0)
+            .fill(p.primary_hi)
+            .box_shadow(glow_shadow(p.glow.alpha(0.8), 0.0, 8.0, 1.0)),
+    );
+    for (key, label, range) in [
+        ("today", "Today", Headline::Today),
+        ("week", "This week", Headline::Week),
+        ("month", "This month", Headline::Month),
+    ] {
+        choices = choices.child(filter_chip(
+            format!("headline-{key}"),
+            label.into(),
+            period == range,
+            p.primary,
+            move |s, _| s.headline = range,
+            p,
+        ));
+    }
+    let comparison = match period {
+        Headline::Today => "vs yesterday",
+        Headline::Week => "vs last week",
+        Headline::Month => "vs last month",
+    };
     let left = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(9.0)
-        .child(
-            row()
-                .items_center()
-                .flex_wrap()
-                .gap(8.0)
-                .child(
-                    el().size(6.0, 6.0)
-                        .radius(3.0)
-                        .fill(p.positive)
-                        .box_shadow(glow_shadow(p.positive.alpha(0.8), 0.0, 8.0, 1.0)),
-                )
-                .child(section_label("TOKENS USED TODAY", p))
-                .child(
-                    text(format!("· {}", Local::now().format("%A, %b %-d")))
-                        .font(TextStyle::new(11.0, 400.0))
-                        .color(p.text_muted)
-                        .single_line(),
-                ),
-        )
+        .child(choices)
         .child(
             row()
                 .items_end()
@@ -2133,7 +2180,7 @@ fn today_hero(r: &Report, p: &Pal, narrow: bool) -> El {
                 .gap(8.0)
                 .child(pill(&dt, dc))
                 .child(
-                    text("vs yesterday")
+                    text(comparison)
                         .font(st_caption())
                         .color(p.text_muted)
                         .single_line(),
@@ -2144,7 +2191,7 @@ fn today_hero(r: &Report, p: &Pal, narrow: bool) -> El {
                         .fill(p.text_muted.alpha(0.6)),
                 )
                 .child(
-                    text(format!("{} today", fmt_usd(today.cost_micros)))
+                    text(fmt_usd(today.cost_micros))
                         .font(TextStyle::new(12.5, 600.0).features("'tnum' 1"))
                         .color(p.text)
                         .single_line(),
@@ -2162,17 +2209,20 @@ fn today_hero(r: &Report, p: &Pal, narrow: bool) -> El {
                 ),
         );
 
+    let first = if period == Headline::Today {
+        end - chrono::Days::new(6)
+    } else {
+        start
+    };
+    let from = first.to_string();
     let tail: Vec<&DayPoint> = r
-        .daily
+        .calendar
         .iter()
-        .rev()
-        .take(7)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
+        .filter(|d| d.day >= from && d.day <= today_name)
         .collect();
     let max = tail.iter().map(|d| d.tokens).max().unwrap_or(0) as f32;
-    let mut bars = row().w_full().h(62.0).gap(5.0).items_end();
+    let gap = if tail.len() > 12 { 2.0 } else { 5.0 };
+    let mut bars = row().w_full().h(62.0).gap(gap).items_end();
     for d in &tail {
         let is_today = d.day == today_name;
         let frac = if max > 0.0 {
@@ -2209,14 +2259,23 @@ fn today_hero(r: &Report, p: &Pal, narrow: bool) -> El {
                     [(0.0, p.primary.alpha(0.8)), (1.0, p.primary.alpha(0.18))],
                 )
         };
-        bars = bars.child(bar);
+        bars = bars.child(bar.help(format!("{} · {} tokens", d.day, fmt_int(d.tokens))));
     }
-    let mut labels = row().w_full().gap(5.0);
-    for d in &tail {
+    let mut labels = row().w_full().gap(gap);
+    for (i, d) in tail.iter().enumerate() {
+        let label = if period == Headline::Month {
+            if i == 0 || (i + 1) % 5 == 0 {
+                (i + 1).to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            weekday_short(&d.day)
+        };
         let is_today = d.day == today_name;
         labels = labels.child(
             row().grow(1.0).min_w(0.0).justify_center().child(
-                text(weekday_short(&d.day))
+                text(label)
                     .font(TextStyle::new(9.5, if is_today { 600.0 } else { 500.0 }).tracking(0.3))
                     .color(if is_today { p.primary_hi } else { p.text_muted })
                     .single_line(),
@@ -2236,7 +2295,12 @@ fn today_hero(r: &Report, p: &Pal, narrow: bool) -> El {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(section_label("LAST 7 DAYS", p))
+                .child(
+                    text(friendly_range(&from, &today_name))
+                        .font(st_caption())
+                        .color(p.text_secondary)
+                        .single_line(),
+                )
                 .child(
                     text(fmt_tokens(days_total))
                         .font(st_mono(10.5, 500.0))
@@ -3067,16 +3131,8 @@ fn devices_strip(r: &Report, p: &Pal) -> El {
             palette[i % palette.len()]
         };
         let id = d.device_id.clone();
-        let name = if d.is_local {
-            format!("{} (this device)", d.name)
-        } else {
-            d.name.clone()
-        };
-        let sub = if d.is_local {
-            format!("This computer · {} calls", fmt_int(d.calls))
-        } else {
-            format!("{} · {} calls", d.platform, fmt_int(d.calls))
-        };
+        let name = d.name.clone();
+        let sub = format!("{} · {} calls", d.platform, fmt_int(d.calls));
         strip = strip.child(
             glass(16.0, tint, p)
                 .key(format!("device-card-{}", d.device_id))
@@ -3150,7 +3206,7 @@ fn overview(r: &Report, s: &App, p: &Pal, narrow: bool) -> El {
         .key("tab-overview")
         .w_full()
         .gap(16.0)
-        .child(today_hero(r, p, narrow))
+        .child(today_hero(r, s.headline, p, narrow))
         .child(stat_row(r, p, narrow));
     if !r.devices.is_empty() && (s.sync.is_some() || r.facets.devices.len() > 1) {
         page = page.child(devices_strip(r, p));
@@ -3501,7 +3557,7 @@ fn devices_tab(r: &Report, s: &App, p: &Pal) -> El {
         "tab-devices",
         "tab-chart-devices",
         "Devices",
-        "Token usage per computer on this account",
+        "All devices · Selected period",
         "Tokens by device",
         "Share of processed tokens",
         &ic::DEVICES,
@@ -3545,7 +3601,7 @@ fn placeholder(s: &App, key: &'static str, title: &str, body: String, p: &Pal) -
 }
 
 fn content_el(s: &App, p: &Pal, narrow: bool) -> El {
-    let report = if s.loading_since.is_some() {
+    let report = if s.loading_since.is_some() && s.tab != Tab::Devices {
         s.report.as_ref()
     } else {
         s.report_current()
@@ -3555,20 +3611,26 @@ fn content_el(s: &App, p: &Pal, narrow: bool) -> El {
         _ if s.tab == Tab::Sync => sync_tab(s, p),
         _ if s.tab == Tab::Allowances => allowance_ui::view(s, p),
         Some(r) if s.tab == Tab::Sessions => sessions::view(r, s, p),
+        Some(r) if s.tab == Tab::Devices => devices_tab(r, s, p),
         None => match &s.error {
             Some(err) => placeholder(s, "state-error", "Could not load usage", tail(err, 180), p),
             None => loading::view(s.tab, p, narrow),
         },
-        Some(r) if r.totals.calls == 0 => placeholder(
-            s,
-            "state-empty",
-            "Nothing recorded yet",
-            format!(
-                "No usage found between {} and {}. Run an agent, then press Scan now.",
-                r.from_day, r.to_day
-            ),
-            p,
-        ),
+        Some(r)
+            if r.totals.calls == 0
+                && !(s.tab == Tab::Overview && r.calendar.iter().any(|d| d.calls > 0)) =>
+        {
+            placeholder(
+                s,
+                "state-empty",
+                "Nothing recorded yet",
+                format!(
+                    "No usage found between {} and {}. Run an agent, then press Scan now.",
+                    r.from_day, r.to_day
+                ),
+                p,
+            )
+        }
         Some(r) => match s.tab {
             Tab::Overview => overview(r, s, p, narrow),
             Tab::Agents => breakdown_tab(
@@ -3618,6 +3680,7 @@ fn content_el(s: &App, p: &Pal, narrow: bool) -> El {
             ),
             Tab::Devices => devices_tab(r, s, p),
             Tab::Tools => tools_tab(r, p),
+            Tab::Skills => skills::view(r, s, p),
             Tab::Sessions => sessions::view(r, s, p),
             Tab::Allowances => allowance_ui::view(s, p),
             Tab::Profile => profile::view(s, p, narrow),
@@ -3675,11 +3738,13 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             PI,
             [(0.0, p.bg_soft.alpha(0.95)), (0.26, p.bg), (1.0, p.bg)],
         )
-        .child(if matches!(s.tab, Tab::Profile | Tab::Allowances) {
-            el()
-        } else {
-            filter_bar_el(s, &p)
-        })
+        .child(
+            if matches!(s.tab, Tab::Profile | Tab::Allowances | Tab::Devices) {
+                el()
+            } else {
+                filter_bar_el(s, &p)
+            },
+        )
         .child(
             col()
                 .key("content-scroll")
@@ -3735,6 +3800,10 @@ fn scene_models(s: &mut App) {
 
 fn scene_projects(s: &mut App) {
     s.tab = Tab::Projects;
+}
+
+fn scene_skills(s: &mut App) {
+    s.tab = Tab::Skills;
 }
 
 fn scene_tools(s: &mut App) {
@@ -3817,6 +3886,7 @@ fn scene_sync_on(s: &mut App) {
         exported_records: 42,
         imported_frames: 2,
         imported_records: 318,
+        profile_changed: false,
         devices: 1,
         errors: Vec::new(),
         telegram: None,
@@ -3838,6 +3908,7 @@ fn main() {
             ("models", scene_models),
             ("projects", scene_projects),
             ("tools", scene_tools),
+            ("skills", scene_skills),
             ("sessions", scene_sessions),
             ("profile", scene_profile),
             ("allowances", scene_allowances),
@@ -4010,6 +4081,18 @@ mod tests {
                     cost_micros: 900_000,
                 },
             ],
+            calendar: if calls == 0 {
+                Vec::new()
+            } else {
+                daily.clone()
+            },
+            skills: vec![wt_store::report::SkillRow {
+                name: "pdfs".into(),
+                calls: 4,
+                turns: 3,
+                tokens: 11000,
+                ..Default::default()
+            }],
             daily,
             session_count: 1,
             sessions: vec![SessionRow {
@@ -4033,6 +4116,8 @@ mod tests {
             tab: Tab::Overview,
             period: report.days,
             metric: Metric::Tokens,
+            headline: Headline::Today,
+            skill_sort: skills::Sort::Calls,
             filter_device: None,
             filter_agent: None,
             theme: ThemeId::Widetok,
@@ -4164,7 +4249,7 @@ mod tests {
     #[test]
     fn nav_clicks_swap_the_active_tab() {
         let (app, _jobs, _msgs) = test_app(fixture(30, 7152));
-        let mut rt = Runtime::new(app, view, (1280.0, 1200.0), env());
+        let mut rt = Runtime::new(app, view, (1280.0, 1360.0), env());
         rt.frame(0.0);
         for (key, tab, marker) in [
             ("nav-agents", Tab::Agents, "tab-agents"),
@@ -4172,6 +4257,7 @@ mod tests {
             ("nav-projects", Tab::Projects, "tab-projects"),
             ("nav-devices", Tab::Devices, "tab-devices"),
             ("nav-tools", Tab::Tools, "chart-tools"),
+            ("nav-skills", Tab::Skills, "tab-skills"),
             ("nav-sessions", Tab::Sessions, "tab-sessions"),
             ("nav-profile", Tab::Profile, "tab-profile"),
             ("nav-allowances", Tab::Allowances, "tab-allowances"),
@@ -4397,10 +4483,27 @@ mod tests {
     #[test]
     fn today_hero_reads_todays_bucket() {
         let r = fixture(30, 10);
-        let (today, yday) = today_stats(&r);
+        let (today, yday) = Headline::Today.totals(&r, Local::now().date_naive());
         assert_eq!(today.tokens, 12_000_000);
         assert_eq!(today.cost_micros, 1_200_000);
-        assert_eq!(yday.map(|d| d.tokens), Some(13_500_000));
+        assert_eq!(yday, 13_500_000);
+    }
+
+    #[test]
+    fn calendar_headline_uses_local_week_and_month_boundaries() {
+        let end = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        assert_eq!(Headline::Week.range(end).0.to_string(), "2025-12-29");
+        assert_eq!(Headline::Month.range(end).1.to_string(), "2025-12-01");
+        let (app, jobs, _) = test_app(fixture(7, 600));
+        let mut rt = Runtime::new(app, view, (900.0, 680.0), env());
+        rt.frame(0.0);
+        rt.click("headline-week");
+        assert!(rt.state.headline == Headline::Week);
+        rt.frame(0.016);
+        rt.click("headline-month");
+        assert!(rt.state.headline == Headline::Month);
+        assert_eq!(rt.state.period, 7);
+        assert!(jobs.try_recv().is_err());
     }
 
     #[test]
@@ -4566,6 +4669,7 @@ mod tests {
             Tab::Projects,
             Tab::Devices,
             Tab::Tools,
+            Tab::Skills,
             Tab::Sessions,
         ]
         .into_iter()
@@ -4575,10 +4679,30 @@ mod tests {
             rt.invalidate();
             rt.frame(i as f64 * 0.016);
             assert!(rt.find("state-loading").is_some(), "{tab:?}");
-            assert!(rt.find("filter-device-all").is_some());
-            assert!(rt.find("filter-device-dev-mac").is_some());
+            assert_eq!(rt.find("filter-device-all").is_some(), tab != Tab::Devices);
+            assert_eq!(
+                rt.find("filter-device-dev-mac").is_some(),
+                tab != Tab::Devices
+            );
             assert!(rt.find("stat-tokens").is_none());
         }
+    }
+
+    #[test]
+    fn skills_sort_and_device_tab_keep_the_active_dashboard_filters() {
+        let (mut app, jobs, _) = test_app(fixture(30, 7152));
+        app.tab = Tab::Skills;
+        let mut rt = Runtime::new(app, view, (900.0, 680.0), env());
+        rt.frame(0.0);
+        rt.click("skill-Tokens");
+        assert!(rt.state.skill_sort == skills::Sort::Tokens);
+        rt.frame(0.016);
+        rt.click("skill-Cost");
+        assert!(rt.state.skill_sort == skills::Sort::Cost);
+        rt.state.filter_device = Some("dev-mac".into());
+        rt.state.select_tab(Tab::Devices);
+        assert!(matches!(jobs.try_recv(), Ok(Job::Load { query }) if query.device.is_none()));
+        assert_eq!(rt.state.filter_device.as_deref(), Some("dev-mac"));
     }
 
     #[test]
@@ -4593,8 +4717,14 @@ mod tests {
         let pal = ThemeId::Widetok.pal();
         let entries = entries_devices(rt.state.report.as_ref().unwrap(), &pal);
         assert_eq!(entries.len(), 2);
-        assert!(entries[0].name.contains("this device"));
-        assert_eq!(entries[1].name, "MacBook-Pro");
+        assert_eq!(entries[0].name, "DESKTOP-VONE · Windows");
+        assert_eq!(entries[1].name, "MacBook-Pro · macOS");
+        let mut report = fixture(7, 1);
+        report.devices.pop();
+        let entries = entries_devices(&report, &pal);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].tokens, 0);
+        assert!(rt.find("filter-device-all").is_none());
     }
 
     fn sync_cfg_host() -> SyncConfig {

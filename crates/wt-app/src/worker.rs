@@ -91,6 +91,7 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                     Ok(outcome) => {
                         sync_failed
                             || outcome.exported_records + outcome.imported_records > 0
+                            || outcome.profile_changed
                             || !outcome.errors.is_empty()
                             || outcome.telegram != telegram
                     }

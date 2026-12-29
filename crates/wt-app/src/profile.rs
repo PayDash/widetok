@@ -59,7 +59,8 @@ impl Draft {
             return Err("Use a username without spaces or @ signs.".into());
         }
         if !link.is_empty()
-            && (!link.starts_with("https://")
+            && (link.len() > 2048
+                || !link.starts_with("https://")
                 || link.len() <= 8
                 || link.chars().any(char::is_whitespace))
         {
@@ -100,13 +101,10 @@ fn settings_path() -> std::path::PathBuf {
     wt_store::data_dir().join("profile.json")
 }
 
-fn save(path: &Path, id: &Identity) -> Result<(), String> {
-    let bytes = serde_json::to_vec(id).map_err(|e| e.to_string())?;
-    let temp = path.with_extension("json.tmp");
+fn save(path: &Path, id: &Identity, fields: &[&str]) -> Result<(), String> {
     std::fs::create_dir_all(path.parent().ok_or("Missing profile directory")?)
-        .and_then(|_| std::fs::write(&temp, bytes))
-        .and_then(|_| std::fs::rename(temp, path))
-        .map_err(|e| format!("Could not save profile. {e}"))
+        .map_err(|e| e.to_string())?;
+    sync::profile::save_fields(path, id, fields).map_err(|e| format!("Could not save profile. {e}"))
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -120,6 +118,7 @@ enum Chart {
 #[derive(Default)]
 pub(super) struct Profile {
     pub device: Option<String>,
+    pub pending_identity: bool,
     pub loading_since: Option<Instant>,
     pub recent: Vec<(Option<String>, Box<ProfileStats>)>,
     pub stats: Option<Result<Box<ProfileStats>, String>>,
@@ -171,12 +170,40 @@ impl Profile {
         profile
     }
 
+    pub fn refresh_identity(&mut self, marks: &Marks) -> bool {
+        if !self.pending_identity || self.draft.is_some() || self.project.is_some() {
+            return false;
+        }
+        self.pending_identity = false;
+        let latest = Self::load(marks);
+        self.identity = latest.identity;
+        self.avatar = latest.avatar;
+        self.message = latest.message;
+        true
+    }
+
     fn apply(&mut self) -> Result<(), String> {
         let Some(draft) = &self.draft else {
             return Ok(());
         };
         let id = draft.identity(self.identity.projects.clone())?;
-        save(&settings_path(), &id)?;
+        let mut fields = Vec::new();
+        if id.nickname != self.identity.nickname {
+            fields.push("nickname");
+        }
+        if id.username != self.identity.username {
+            fields.push("username");
+        }
+        if id.bio != self.identity.bio {
+            fields.push("bio");
+        }
+        if id.link != self.identity.link {
+            fields.push("link");
+        }
+        if id.avatar != self.identity.avatar {
+            fields.push("avatar");
+        }
+        save(&settings_path(), &id, &fields)?;
         self.identity = id;
         self.avatar = draft.avatar.clone();
         self.draft = None;
@@ -745,10 +772,17 @@ fn insights(title: &'static str, rows: impl Iterator<Item = (String, String)>, p
                         .min_w(0.0)
                         .font(st_name())
                         .color(p.text_secondary)
-                        .single_line()
+                        .truncate()
                         .help_when_truncated(label),
                 )
-                .child(text(value).font(st_num()).color(p.text).single_line()),
+                .child(
+                    text(value)
+                        .font(st_num())
+                        .color(p.text)
+                        .w(78.0)
+                        .align(Align::End)
+                        .single_line(),
+                ),
         );
     }
     body
@@ -805,7 +839,7 @@ fn toolbar(s: &App, p: &Pal) -> El {
             let id = d.device_id.clone();
             devices = devices.child(filter_chip(
                 format!("profile-device-{id}"),
-                device_label(d, true),
+                d.name.clone(),
                 profile.device.as_ref() == Some(&id),
                 p.primary,
                 move |s, _| select_device(s, Some(id.clone())),
@@ -873,6 +907,14 @@ fn dashboard(s: &App, stats: &ProfileStats, p: &Pal, narrow: bool) -> El {
         stats.skills.iter().map(|(k, n)| (k.clone(), fmt_int(*n))),
         p,
     );
+    let skills = skills.child(filter_chip(
+        "profile-skills".into(),
+        "View skills".into(),
+        false,
+        p.primary,
+        |s, _| s.select_tab(Tab::Skills),
+        p,
+    ));
     let skills = if stats.unnamed_skills > 0 {
         skills.child(
             text(format!("{} unnamed calls", fmt_int(stats.unnamed_skills)))
@@ -917,7 +959,9 @@ pub(super) fn view(s: &App, p: &Pal, narrow: bool) -> El {
     let profile = &s.profile;
     let body = match (&profile.draft, &profile.stats) {
         (Some(draft), _) => editor(s, draft, p),
-        _ if profile.project.is_some() => showcase::editor(profile.project.as_ref().unwrap(), p),
+        _ if profile.project.is_some() => {
+            showcase::editor(profile.project.as_ref().unwrap(), s.sync.is_some(), p)
+        }
         (_, Some(Ok(stats))) if profile.preview => preview(s, stats, p),
         (_, Some(Ok(stats))) => dashboard(s, stats, p, narrow),
         (_, Some(Err(e))) => col().gap(16.0).child(toolbar(s, p)).child(empty_note(e, p)),
@@ -959,7 +1003,12 @@ mod tests {
         let identity = draft
             .identity(vec![showcase::Project::named("Project")])
             .unwrap();
-        save(&path, &identity).unwrap();
+        save(
+            &path,
+            &identity,
+            &["nickname", "username", "bio", "link", "avatar", "projects"],
+        )
+        .unwrap();
         let profile = Profile::read(&path, &marks);
         assert_eq!(profile.identity.nickname, "Sample");
         assert_eq!(profile.identity.username, "sample");
@@ -968,7 +1017,12 @@ mod tests {
         edit.photo.clear();
         edit.username = TextEdit::new("another");
         let identity = edit.identity(profile.identity.projects).unwrap();
-        save(&path, &identity).unwrap();
+        save(
+            &path,
+            &identity,
+            &["nickname", "username", "bio", "link", "avatar", "projects"],
+        )
+        .unwrap();
         let updated = Profile::read(&path, &marks);
         assert_eq!(updated.identity.username, "another");
         assert!(updated.avatar.is_none());

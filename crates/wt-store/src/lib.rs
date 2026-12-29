@@ -120,6 +120,7 @@ pub struct ScanStats {
 pub struct Store {
     conn: Connection,
     device_id: String,
+    profile_path: Option<PathBuf>,
     hub: Option<sync::Hub>,
     telegram_cache: Option<sync::TelegramCache>,
     telegram_batch_time: std::time::Duration,
@@ -169,6 +170,8 @@ impl Store {
         Ok(Store {
             conn,
             device_id,
+            profile_path: (path != Path::new(":memory:"))
+                .then(|| path.with_file_name("profile.json")),
             hub: None,
             telegram_cache: None,
             telegram_batch_time: std::time::Duration::from_secs(10),

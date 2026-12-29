@@ -12,6 +12,8 @@
 //! AAD `vault_id|device_id|frame_id`. The pairing code carries vault id + key,
 //! plus the host's reachable URLs for direct sync.
 
+pub mod profile;
+
 use crate::{Store, hex_encode, now_ms, random_bytes, report::DeviceInfo};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -108,6 +110,8 @@ pub struct SyncOutcome {
     pub exported_records: usize,
     pub imported_frames: usize,
     pub imported_records: usize,
+    #[serde(default)]
+    pub profile_changed: bool,
     pub devices: usize,
     pub errors: Vec<String>,
     #[serde(default)]
@@ -187,6 +191,8 @@ struct Frame {
     platform: String,
     exported_at_ms: i64,
     records: Vec<SyncRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<profile::Update>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1871,6 +1877,19 @@ fn sync_telegram(
     import_available(store, cfg, out)
 }
 
+fn publish_frame(cfg: &SyncConfig, frame: &Frame) -> Result<(), String> {
+    let frame_id: [u8; 16] = random_bytes(16)?.try_into().expect("16 random bytes");
+    let json = serde_json::to_vec(frame).map_err(|e| e.to_string())?;
+    let compressed = zstd::encode_all(&json[..], 3).map_err(|e| format!("zstd: {e}"))?;
+    let blob = encrypt_frame(cfg, &frame_id, &frame.device_id, &compressed)?;
+    let dir = cfg.folder.join("shards").join(&frame.device_id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create shard dir: {e}"))?;
+    let name = format!("{}.wtf", hex_encode(&frame_id));
+    let tmp = dir.join(format!(".{name}.tmp"));
+    std::fs::write(&tmp, blob).map_err(|e| format!("write frame: {e}"))?;
+    std::fs::rename(&tmp, dir.join(name)).map_err(|e| format!("publish frame: {e}"))
+}
+
 fn export_pending(
     store: &mut Store,
     cfg: &SyncConfig,
@@ -1878,7 +1897,9 @@ fn export_pending(
 ) -> Result<(), String> {
     let device_id = store.device_id().to_string();
     let (device_name, platform) = store.device_info(&device_id);
-    let dir = cfg.folder.join("shards").join(&device_id);
+    if let Err(e) = profile::export(store, cfg, out, &device_name, &platform) {
+        push_error(out, format!("Profile sync: {e}"));
+    }
     loop {
         // Older readers accept at most four regular batches per frame.
         let batch = if cfg.role == SyncRole::Telegram {
@@ -1890,7 +1911,6 @@ fn export_pending(
         if records.is_empty() {
             break;
         }
-        let frame_id: [u8; 16] = random_bytes(16)?.try_into().expect("16 random bytes");
         let frame = Frame {
             v: 1,
             device_id: device_id.clone(),
@@ -1898,16 +1918,9 @@ fn export_pending(
             platform: platform.clone(),
             exported_at_ms: now_ms(),
             records,
+            profile: None,
         };
-        let json = serde_json::to_vec(&frame).map_err(|e| e.to_string())?;
-        let compressed = zstd::encode_all(&json[..], 3).map_err(|e| format!("zstd: {e}"))?;
-        let blob = encrypt_frame(cfg, &frame_id, &device_id, &compressed)?;
-        std::fs::create_dir_all(&dir).map_err(|e| format!("create shard dir: {e}"))?;
-        let name = format!("{}.wtf", hex_encode(&frame_id));
-        let tmp = dir.join(format!(".{name}.tmp"));
-        let final_path = dir.join(&name);
-        std::fs::write(&tmp, &blob).map_err(|e| format!("write frame: {e}"))?;
-        std::fs::rename(&tmp, &final_path).map_err(|e| format!("publish frame: {e}"))?;
+        publish_frame(cfg, &frame)?;
         let ids: Vec<String> = frame.records.iter().map(|r| r.id.clone()).collect();
         store.mark_exported(&ids)?;
         out.exported_frames += 1;
@@ -1986,7 +1999,8 @@ fn import_available(
                 }
             }
             match import_one(store, cfg, &path, &device_dir, &frame_id, &stem) {
-                Ok(inserted) => {
+                Ok((inserted, changed)) => {
+                    out.profile_changed |= changed;
                     out.imported_frames += 1;
                     out.imported_records += inserted;
                 }
@@ -2010,7 +2024,7 @@ fn import_one(
     device_dir: &str,
     frame_id: &[u8; 16],
     stem: &str,
-) -> Result<usize, String> {
+) -> Result<(usize, bool), String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("stat: {e}"))?;
     if meta.len() > MAX_FRAME_BYTES {
         return Err("frame too large".to_string());
@@ -2030,8 +2044,13 @@ fn import_one(
         return Err("frame holds too many records".to_string());
     }
     let inserted = store.import_frame(&frame)?;
+    let changed = if let Some(update) = &frame.profile {
+        profile::import(store, update)?
+    } else {
+        false
+    };
     store.mark_frame(stem, &frame.device_id)?;
-    Ok(inserted)
+    Ok((inserted, changed))
 }
 
 // ---------------------------------------------------------------------------
@@ -2335,6 +2354,8 @@ impl Store {
             .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM devices WHERE device_id != ?1", params![own])
             .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM meta WHERE key = 'profile_sync'", [])
+            .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM sync_frames", [])
             .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM sync_exported", [])
@@ -2431,6 +2452,7 @@ mod tests {
             platform: "test".into(),
             exported_at_ms: now_ms(),
             records: local.pending_export(&device, 10).unwrap(),
+            profile: None,
         };
         peer.import_frame(&frame).unwrap();
         assert_eq!(peer.profile(None).unwrap().unnamed_skills, 1);
@@ -2590,6 +2612,56 @@ mod tests {
     }
 
     #[test]
+    fn profile_sync_merges_fields_and_replays_images_without_usage_changes() {
+        let root = temp_dir("profile");
+        let (vault, _) = create_vault(&root.join("vault")).unwrap();
+        let mut a = Store::open(&root.join("a/widetok.db")).unwrap();
+        let mut b = Store::open(&root.join("b/widetok.db")).unwrap();
+        let path_a = root.join("a/profile.json");
+        let path_b = root.join("b/profile.json");
+        let photo = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfixture");
+        let a_profile = serde_json::json!({"nickname":"Sample", "avatar":photo, "projects":[{"name":"Project","photo":photo}]});
+        let b_profile = serde_json::json!({"bio":"From PC"});
+        profile::save_fields(&path_a, &a_profile, &["nickname", "avatar", "projects"]).unwrap();
+        profile::save_fields(&path_b, &b_profile, &["bio"]).unwrap();
+        sync_store(&mut a, &vault).unwrap();
+        assert!(sync_store(&mut b, &vault).unwrap().profile_changed);
+        assert!(sync_store(&mut a, &vault).unwrap().profile_changed);
+        sync_store(&mut b, &vault).unwrap();
+        sync_store(&mut a, &vault).unwrap();
+        let read = |path: &Path| {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
+        };
+        assert_eq!(read(&path_a), read(&path_b));
+        assert_eq!(read(&path_b)["avatar"], photo);
+        assert_eq!(read(&path_b)["projects"][0]["photo"], photo);
+        assert_eq!(read(&path_a)["bio"], "From PC");
+        assert_eq!(sync_store(&mut a, &vault).unwrap().exported_frames, 0);
+        assert_eq!(sync_store(&mut b, &vault).unwrap().exported_frames, 0);
+        profile::save_fields(&path_a, &serde_json::json!({"avatar":""}), &["avatar"]).unwrap();
+        profile::save_fields(&path_b, &serde_json::json!({"projects":[]}), &["projects"]).unwrap();
+        sync_store(&mut a, &vault).unwrap();
+        sync_store(&mut b, &vault).unwrap();
+        sync_store(&mut a, &vault).unwrap();
+        assert_eq!(read(&path_a), read(&path_b));
+        assert_eq!(read(&path_b)["avatar"], "");
+        assert_eq!(read(&path_a)["projects"], serde_json::json!([]));
+        assert_eq!(a.report(7).unwrap().totals.calls, 0);
+        assert_eq!(b.report(7).unwrap().totals.calls, 0);
+        for (device, frame) in list_frames(&vault.folder) {
+            let path = vault
+                .folder
+                .join("shards")
+                .join(device)
+                .join(format!("{frame}.wtf"));
+            let bytes = std::fs::read(path).unwrap();
+            assert!(!bytes.windows(6).any(|window| window == b"Sample"));
+        }
+        drop((a, b));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn direct_sync_exchanges_frames_over_local_http() {
         let root = temp_dir("direct");
         let (host, code) = create_direct_vault_in(&root.join("host-vaults")).unwrap();
@@ -2609,8 +2681,15 @@ mod tests {
         let mut client = client_join.clone();
         client.hub_urls = vec![format!("http://127.0.0.1:{}", host.port)];
 
-        let mut a = Store::open(&root.join("host.db")).unwrap();
-        let mut b = Store::open(&root.join("client.db")).unwrap();
+        let mut a = Store::open(&root.join("host/widetok.db")).unwrap();
+        let mut b = Store::open(&root.join("client/widetok.db")).unwrap();
+        let photo = base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8\xfffixture");
+        profile::save_fields(
+            &root.join("host/profile.json"),
+            &serde_json::json!({"avatar":photo}),
+            &["avatar"],
+        )
+        .unwrap();
         let pricing = Pricing::bundled();
         let now = now_ms();
         a.apply_records("codex", &[rec("h1", now - 1_000, 1_000)], &pricing)
@@ -2623,6 +2702,11 @@ mod tests {
             .unwrap();
         let out_b = sync_store(&mut b, &client).unwrap();
         assert_eq!(out_b.imported_records, 1);
+        assert!(out_b.profile_changed);
+        assert_eq!(
+            std::fs::read(root.join("client/profile.json")).unwrap(),
+            std::fs::read(root.join("host/profile.json")).unwrap()
+        );
         assert!(out_b.errors.is_empty(), "{:?}", out_b.errors);
 
         // Host picks up the client's pushed frame on its next sync.
@@ -2798,19 +2882,23 @@ mod tests {
         assert_eq!(out.imported_records, 0);
         assert!(!out.errors.is_empty());
 
-        // Flip one ciphertext byte in A's frame; a fresh peer must reject it.
-        let frame = std::fs::read_dir(folder.join("shards").join(a.device_id()))
-            .unwrap()
-            .flatten()
-            .next()
-            .unwrap()
-            .path();
-        let mut blob = std::fs::read(&frame).unwrap();
-        let last = blob.len() - 1;
-        blob[last] ^= 0xff;
-        std::fs::write(&frame, blob).unwrap();
+        // Every frame in the shard, including profile updates, must reject tampering.
+        for (device, frame) in list_frames(&folder) {
+            if device != a.device_id() {
+                continue;
+            }
+            let path = folder
+                .join("shards")
+                .join(device)
+                .join(format!("{frame}.wtf"));
+            let mut blob = std::fs::read(&path).unwrap();
+            let last = blob.len() - 1;
+            blob[last] ^= 0xff;
+            std::fs::write(&path, blob).unwrap();
+        }
         let mut peer = Store::open(&root.join("peer.db")).unwrap();
         let out = sync_store(&mut peer, &cfg_a).unwrap();
+        assert_eq!(out.imported_frames, 0);
         assert_eq!(out.imported_records, 0);
         assert!(!out.errors.is_empty());
         let _ = std::fs::remove_dir_all(&root);
