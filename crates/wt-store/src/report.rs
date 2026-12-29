@@ -280,7 +280,7 @@ fn breakdown(
         .collect())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ProfileStats {
     pub totals: Totals,
     pub peak: u64,

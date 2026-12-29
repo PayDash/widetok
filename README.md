@@ -42,7 +42,7 @@ Open **Profile** for lifetime tokens, the highest daily total, streaks and the l
 
 Switch between **Daily**, **Weekly** and **Cumulative** for the last 365 days. Hover over a day for its exact token and call counts. Agents and models rank by tokens. Tools and skills rank by calls.
 
-Use **Edit profile** to set your nickname, username, bio, HTTPS link and photo (PNG or JPEG up to 5 MB). Pin up to three projects in **Showcase**. The app stores these settings in `<data dir>/profile.json` on this computer. Set up each computer separately.
+Use **Edit profile** to set your nickname, username, bio, HTTPS link and photo. In **Showcase**, choose a suggested project or **Add project** to create a card. Each of the three cards can have its own picture, name, bio and GitHub repository. Enter a GitHub URL or `owner/repo`, or leave the field blank to hide the link. Choose **Edit** on a card to change or remove it. Photos and project pictures accept PNG, JPEG and WebP up to 5 MB. These settings live in `<data dir>/profile.json` on this computer.
 
 **Preview & share** lets you hide the bio, records or activity before saving a PNG. The preview includes your identity and lifetime token total. Project names, links, device names, costs, subscription details and usage rankings stay outside the export.
 

@@ -10,7 +10,7 @@ name = "widetok-app"
 path = "src/main.rs"
 
 [dependencies]
-rune = { workspace = true }
+rune = { workspace = true, features = ["native-file-dialog"] }
 wt-core = { path = "../wt-core" }
 wt-store = { path = "../wt-store" }
 chrono = { workspace = true }

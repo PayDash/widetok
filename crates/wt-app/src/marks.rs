@@ -32,6 +32,7 @@ pub struct Marks {
     _cache: ImageCache,
     marks: Vec<(&'static str, Image)>,
     logo: Option<Image>,
+    noir_logo: Option<rune::Pixels>,
 }
 
 impl Marks {
@@ -46,10 +47,22 @@ impl Marks {
             .filter_map(|(id, bytes)| load(bytes, 28.0).map(|img| (*id, img)))
             .collect();
         let logo = load(LOGO_SVG, 72.0);
+        let noir_logo = logo.as_ref().and_then(|image| {
+            let (width, height, mut rgba) = image.pixels().to_rgba()?;
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                let gray = (0.2126 * f32::from(pixel[0])
+                    + 0.7152 * f32::from(pixel[1])
+                    + 0.0722 * f32::from(pixel[2]))
+                .round() as u8;
+                pixel[..3].fill(gray);
+            }
+            Some(rune::Pixels::from_rgba(width, height, rgba))
+        });
         Self {
             _cache: cache,
             marks,
             logo,
+            noir_logo,
         }
     }
 
@@ -59,8 +72,11 @@ impl Marks {
         Ok(image)
     }
 
-    pub fn logo(&self) -> Option<&Image> {
-        self.logo.as_ref()
+    pub fn logo(&self, theme: super::ThemeId) -> Option<&rune::Pixels> {
+        if theme == super::ThemeId::Noir {
+            return self.noir_logo.as_ref();
+        }
+        self.logo.as_ref().map(Image::pixels)
     }
 
     pub fn get(&self, id: &str) -> Option<&Image> {
@@ -149,6 +165,27 @@ pub fn model_mark(model: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn noir_logo_is_monochrome() {
+        let marks = Marks::load(super::super::noop_waker());
+        let logo = marks.logo(super::super::ThemeId::Noir).unwrap();
+        let bytes = logo.rgba();
+        assert!(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[0] == p[1] && p[1] == p[2])
+        );
+        assert!(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0] > 175 && p[3] > 0)
+        );
+    }
 
     #[test]
     fn agents_and_models_resolve_to_bundled_marks() {

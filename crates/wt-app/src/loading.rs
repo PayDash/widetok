@@ -1,5 +1,20 @@
 //! Keep the selected filters visible and reserve the dashboard layout while the worker loads data.
 use super::*;
+use std::time::Instant;
+
+// Keep the last frame in place until slow queries actually need a placeholder.
+const GRACE: Duration = Duration::from_millis(180);
+
+pub(super) fn expire(start: &mut Option<Instant>, tx: &mut Tx) -> bool {
+    let Some(time) = start else { return false };
+    if let Some(remaining) = GRACE.checked_sub(time.elapsed()) {
+        tx.wake_after(remaining);
+        false
+    } else {
+        *start = None;
+        true
+    }
+}
 
 pub(super) fn block(p: &Pal, width: f32, height: f32) -> El {
     el().size(width, height)

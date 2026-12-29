@@ -1,4 +1,6 @@
 //! Local identity and a private usage view. Only the preview card is captured for export.
+mod showcase;
+
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rune::FileDialogOptions;
@@ -15,7 +17,7 @@ struct Identity {
     username: String,
     bio: String,
     avatar: String,
-    projects: Vec<String>,
+    projects: Vec<showcase::Project>,
     link: String,
 }
 
@@ -42,7 +44,7 @@ impl Draft {
         }
     }
 
-    fn identity(&self, projects: Vec<String>) -> Result<Identity, String> {
+    fn identity(&self, projects: Vec<showcase::Project>) -> Result<Identity, String> {
         let nickname = self.nickname.text.trim();
         let username = self.username.text.trim().trim_start_matches('@');
         let bio = self.bio.text.trim();
@@ -81,9 +83,11 @@ fn read_photo(path: &Path, marks: &Marks) -> Result<(Image, String), String> {
         .and_then(|f| f.take(MAX_PHOTO + 1).read_to_end(&mut bytes))
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_PHOTO
-        || !(bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xff, 0xd8, 0xff]))
+        || !(bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            || bytes.starts_with(&[0xff, 0xd8, 0xff])
+            || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")))
     {
-        return Err("Choose a PNG or JPEG up to 5 MB.".into());
+        return Err("Choose a PNG, JPEG or WebP up to 5 MB.".into());
     }
     let photo = STANDARD.encode(&bytes);
     let image = marks
@@ -116,10 +120,13 @@ enum Chart {
 #[derive(Default)]
 pub(super) struct Profile {
     pub device: Option<String>,
+    pub loading_since: Option<Instant>,
+    pub recent: Vec<(Option<String>, Box<ProfileStats>)>,
     pub stats: Option<Result<Box<ProfileStats>, String>>,
     identity: Identity,
     avatar: Option<Image>,
     draft: Option<Draft>,
+    project: Option<showcase::Draft>,
     chart: Chart,
     preview: bool,
     hide_records: bool,
@@ -144,7 +151,10 @@ impl Profile {
             }
         };
         match serde_json::from_slice::<Identity>(&bytes) {
-            Ok(id) => {
+            Ok(mut id) => {
+                for project in &mut id.projects {
+                    project.load_image(marks);
+                }
                 if !id.avatar.is_empty() {
                     profile.avatar = STANDARD
                         .decode(&id.avatar)
@@ -172,36 +182,24 @@ impl Profile {
         self.draft = None;
         Ok(())
     }
-
-    fn pin(&mut self, name: &str) -> Result<(), String> {
-        let mut id = self.identity.clone();
-        if id.projects.iter().any(|v| v == name) {
-            id.projects.retain(|v| v != name);
-        } else if id.projects.len() < 3 {
-            id.projects.push(name.to_string());
-        } else {
-            return Err("Unpin a project to make room for another.".into());
-        }
-        save(&settings_path(), &id)?;
-        self.identity = id;
-        Ok(())
-    }
 }
 
 fn choose_photo(_: &mut App, tx: &mut Tx) {
-    let options = FileDialogOptions::new().filter("Profile photo", &["png", "jpg", "jpeg"]);
+    let options = FileDialogOptions::new().filter("Images", &["png", "jpg", "jpeg", "webp"]);
     tx.open_file(options, |s: &mut App, result, _| {
         let profile = &mut s.profile;
-        let Some(draft) = &mut profile.draft else {
-            return;
-        };
         match result
             .map_err(|e| e.to_string())
             .and_then(|path| path.map(|path| read_photo(&path, &s.marks)).transpose())
         {
             Ok(Some((image, photo))) => {
-                draft.avatar = Some(image);
-                draft.photo = photo;
+                if let Some(draft) = &mut profile.draft {
+                    draft.avatar = Some(image);
+                    draft.photo = photo;
+                } else if let Some(project) = &mut profile.project {
+                    project.image = Some(image);
+                    project.photo = photo;
+                }
                 profile.message.clear();
             }
             Ok(None) => (),
@@ -243,7 +241,11 @@ fn editor(s: &App, draft: &Draft, p: &Pal) -> El {
             row()
                 .items_center()
                 .gap(12.0)
-                .child(photo(s, draft.avatar.as_ref(), p))
+                .child(
+                    photo(s, draft.avatar.as_ref(), p)
+                        .cursor(Cursor::Pointer)
+                        .on_press(choose_photo),
+                )
                 .child(ghost(
                     "profile-photo",
                     "Choose photo",
@@ -721,74 +723,6 @@ fn preview(s: &App, stats: &ProfileStats, p: &Pal) -> El {
         .child(image)
 }
 
-fn showcase(profile: &Profile, stats: &ProfileStats, p: &Pal) -> El {
-    let id = &profile.identity;
-    let mut body = card("profile-showcase", p.primary, p)
-        .child(text("Showcase").font(st_card_title()).color(p.text));
-    if !id.link.is_empty() {
-        let link = id.link.clone();
-        body = body.child(
-            text(&id.link)
-                .font(st_name())
-                .color(p.primary_hi)
-                .wrap()
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut App, tx: &mut Tx| {
-                    s.profile.message = tx
-                        .open_url(&link)
-                        .err()
-                        .map(|e| e.to_string())
-                        .unwrap_or_default();
-                }),
-        );
-    }
-    let mut pins = row().gap(6.0).items_center().flex_wrap();
-    for name in &id.projects {
-        let project = name.clone();
-        pins = pins.child(filter_chip(
-            format!("unpin-{name}"),
-            format!("{name}   ×"),
-            true,
-            p.primary,
-            move |s, _| s.profile.message = s.profile.pin(&project).err().unwrap_or_default(),
-            p,
-        ));
-    }
-    if id.projects.is_empty() && id.link.is_empty() {
-        body = body.child(empty_note(
-            "Pin a project below or add a link in Edit profile.",
-            p,
-        ));
-    }
-    if !id.projects.is_empty() {
-        body = body.child(pins);
-    }
-    if id.projects.len() < 3 {
-        let mut projects = stats
-            .projects
-            .iter()
-            .filter(|r| r.name != "no project" && !id.projects.contains(&r.name))
-            .take(5)
-            .peekable();
-        if projects.peek().is_some() {
-            let mut candidates = row().gap(6.0).items_center().flex_wrap();
-            for project in projects {
-                let name = project.name.clone();
-                candidates = candidates.child(filter_chip(
-                    format!("pin-{name}"),
-                    format!("+ {name}"),
-                    false,
-                    p.primary,
-                    move |s, _| s.profile.message = s.profile.pin(&name).err().unwrap_or_default(),
-                    p,
-                ));
-            }
-            body = body.child(candidates);
-        }
-    }
-    body
-}
-
 fn insights(title: &'static str, rows: impl Iterator<Item = (String, String)>, p: &Pal) -> El {
     let mut body = card(title, p.primary, p)
         .grow(1.0)
@@ -821,11 +755,33 @@ fn insights(title: &'static str, rows: impl Iterator<Item = (String, String)>, p
 }
 
 fn select_device(s: &mut App, device: Option<String>) {
-    if s.profile.device != device {
-        s.profile.device = device;
-        s.profile.stats = None;
-        s.load_profile();
+    let profile = &mut s.profile;
+    if profile.device == device {
+        return;
     }
+    let previous = std::mem::replace(&mut profile.device, device);
+    let today = today_key();
+    let fresh = |stats: &ProfileStats| stats.daily.last().is_some_and(|day| day.day == today);
+    if profile.loading_since.is_none()
+        && let Some(Ok(stats)) = &profile.stats
+        && fresh(stats)
+    {
+        if profile.recent.len() >= 4 {
+            profile.recent.remove(0);
+        }
+        profile.recent.push((previous, stats.clone()));
+    }
+    if let Some(i) = profile
+        .recent
+        .iter()
+        .position(|(d, stats)| d == &profile.device && fresh(stats))
+    {
+        profile.stats = Some(Ok(profile.recent.remove(i).1));
+        profile.loading_since = None;
+    } else {
+        profile.loading_since = profile.stats.is_some().then(Instant::now);
+    }
+    s.load_profile();
 }
 
 fn toolbar(s: &App, p: &Pal) -> El {
@@ -883,6 +839,7 @@ fn toolbar(s: &App, p: &Pal) -> El {
                 },
                 p,
             )
+            .disabled(profile.loading_since.is_some())
         } else {
             loading::block(p, 130.0, 40.0).key("profile-preview-pending")
         })
@@ -942,7 +899,7 @@ fn dashboard(s: &App, stats: &ProfileStats, p: &Pal, narrow: bool) -> El {
                 .child(records(stats, p)),
         )
         .child(activity(stats, profile.chart, p))
-        .child(showcase(profile, stats, p))
+        .child(showcase::view(profile, stats, p).disabled(profile.loading_since.is_some()))
         .child(lists)
 }
 
@@ -950,6 +907,7 @@ pub(super) fn view(s: &App, p: &Pal, narrow: bool) -> El {
     let profile = &s.profile;
     let body = match (&profile.draft, &profile.stats) {
         (Some(draft), _) => editor(s, draft, p),
+        _ if profile.project.is_some() => showcase::editor(profile.project.as_ref().unwrap(), p),
         (_, Some(Ok(stats))) if profile.preview => preview(s, stats, p),
         (_, Some(Ok(stats))) => dashboard(s, stats, p, narrow),
         (_, Some(Err(e))) => col().gap(16.0).child(toolbar(s, p)).child(empty_note(e, p)),
@@ -988,7 +946,9 @@ mod tests {
             photo: STANDARD.encode(photo),
             ..Default::default()
         };
-        let identity = draft.identity(vec!["Project".into()]).unwrap();
+        let identity = draft
+            .identity(vec![showcase::Project::named("Project")])
+            .unwrap();
         save(&path, &identity).unwrap();
         let profile = Profile::read(&path, &marks);
         assert_eq!(profile.identity.nickname, "Sample");
@@ -1002,7 +962,7 @@ mod tests {
         let updated = Profile::read(&path, &marks);
         assert_eq!(updated.identity.username, "another");
         assert!(updated.avatar.is_none());
-        assert_eq!(updated.identity.projects, ["Project"]);
+        assert_eq!(updated.identity.projects[0].name, "Project");
         std::fs::remove_file(path).unwrap();
     }
 }

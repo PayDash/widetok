@@ -32,7 +32,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use theme::{Pal, ThemeId};
 use wt_core::Pricing;
 use wt_store::report::{DayPoint, DeviceInfo, Query, Report, Row, ToolRow};
@@ -257,6 +257,8 @@ struct App {
     allowance_error: Option<String>,
     scanning: bool,
     loading: bool,
+    loading_since: Option<Instant>,
+    recent_reports: Vec<Report>,
     error: Option<String>,
     jobs: Sender<Job>,
     inbox: Receiver<Msg>,
@@ -308,6 +310,7 @@ impl App {
             .send(Job::Profile(self.profile.device.clone()))
             .is_err()
         {
+            self.profile.loading_since = None;
             self.profile.stats = Some(Err("Background worker is not running.".into()));
         }
     }
@@ -330,18 +333,36 @@ impl App {
     fn reload(&mut self) {
         self.session_page = 0;
         self.session_results = None;
-        self.loading = true;
         self.error = None;
-        if self
-            .jobs
-            .send(Job::Load {
-                query: self.query(),
-            })
-            .is_err()
+        let query = self.query();
+        let day = today_key();
+        let matches = |r: &Report| r.matches(&query) && r.to_day == day;
+        if !self.report.as_ref().is_some_and(matches)
+            && let Some(index) = self.recent_reports.iter().position(matches)
         {
+            let cached = self.recent_reports.remove(index);
+            self.replace_report(cached);
+        }
+        self.loading = !self.report.as_ref().is_some_and(matches);
+        self.loading_since = (self.loading && self.report.is_some()).then(Instant::now);
+        if self.jobs.send(Job::Load { query }).is_err() {
             self.loading = false;
+            self.loading_since = None;
             self.error = Some("Background worker is not running.".to_string());
         }
+    }
+
+    fn replace_report(&mut self, report: Report) {
+        if let Some(old) = self.report.replace(report)
+            && !old.matches(&self.query())
+        {
+            if self.recent_reports.len() >= 12 {
+                self.recent_reports.remove(0);
+            }
+            self.recent_reports.push(old);
+        }
+        self.loading_since = None;
+        self.loading = false;
     }
 
     fn set_period(&mut self, days: u32) {
@@ -508,18 +529,18 @@ impl App {
                         Msg::Profile(device, result) => {
                             if device == self.profile.device {
                                 self.profile.stats = Some(result);
+                                self.profile.loading_since = None;
                             }
                         }
                         Msg::Loaded(rep) => {
                             if rep.matches(&self.query()) {
-                                self.report = Some(*rep);
+                                self.replace_report(*rep);
                                 if self.tab == Tab::Profile {
                                     self.load_profile();
                                 }
                                 if self.tab == Tab::Sessions {
                                     self.request_sessions();
                                 }
-                                self.loading = false;
                                 self.error = None;
                             }
                         }
@@ -558,6 +579,10 @@ impl App {
                         },
                         Msg::Scanned(info) => {
                             self.scanning = false;
+                            if info.inserted > 0 {
+                                self.recent_reports.clear();
+                                self.profile.recent.clear();
+                            }
                             self.scan = Some(info);
                         }
                         Msg::TelegramProgress(progress) => {
@@ -569,6 +594,14 @@ impl App {
                             let had = self.sync.is_some();
                             self.sync_busy = false;
                             self.sync = update.config;
+                            if update
+                                .outcome
+                                .as_ref()
+                                .is_some_and(|o| o.imported_records > 0)
+                            {
+                                self.recent_reports.clear();
+                                self.profile.recent.clear();
+                            }
                             self.sync_last = update.outcome;
                             self.sync_error = update.error;
                             if !had && self.sync.is_some() {
@@ -590,6 +623,7 @@ impl App {
                         Msg::Failed(e) => {
                             self.scanning = false;
                             self.loading = false;
+                            self.loading_since = None;
                             self.error = Some(e);
                         }
                     }
@@ -600,6 +634,7 @@ impl App {
                         self.sync_busy = false;
                         self.scanning = false;
                         self.loading = false;
+                        self.loading_since = None;
                         self.error = Some("Background worker stopped.".to_string());
                         changed = true;
                     }
@@ -680,6 +715,8 @@ fn init() -> App {
         // Only the live window queues the startup scan.
         scanning: false,
         loading: false,
+        loading_since: None,
+        recent_reports: Vec::new(),
         error: None,
         jobs: job_tx,
         inbox: msg_rx,
@@ -739,8 +776,13 @@ fn setup(s: &mut App, waker: Waker) {
     }
 }
 
-fn poll(s: &mut App, _t: f64, _tx: &mut Tx) -> bool {
+fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     let mut changed = s.drain();
+    changed |= loading::expire(&mut s.loading_since, tx);
+    if loading::expire(&mut s.profile.loading_since, tx) {
+        s.profile.stats = None;
+        changed = true;
+    }
     if s.theme != s.saved_theme {
         s.saved_theme = s.theme;
         save_theme(s.theme);
@@ -1262,8 +1304,8 @@ fn vertical_bar(h: f32, top_r: f32, highlight: bool, empty: bool, p: &Pal) -> El
 
 fn logo_el(s: &App, size: f32, p: &Pal) -> El {
     let e = el().size(size, size).radius(size * 0.26);
-    let e = match s.marks.logo() {
-        Some(img) => e.pixels_fit(img.pixels(), SurfaceFit::Fit),
+    let e = match s.marks.logo(s.theme) {
+        Some(pixels) => e.pixels_fit(pixels, SurfaceFit::Fit),
         None => e
             .fill(p.primary)
             .center()
@@ -3503,7 +3545,11 @@ fn placeholder(s: &App, key: &'static str, title: &str, body: String, p: &Pal) -
 }
 
 fn content_el(s: &App, p: &Pal, narrow: bool) -> El {
-    let report = s.report_current();
+    let report = if s.loading_since.is_some() {
+        s.report.as_ref()
+    } else {
+        s.report_current()
+    };
     let body = match report {
         _ if s.tab == Tab::Profile => profile::view(s, p, narrow),
         _ if s.tab == Tab::Sync => sync_tab(s, p),
@@ -3598,7 +3644,9 @@ fn content_el(s: &App, p: &Pal, narrow: bool) -> El {
                 .wrap(),
         );
     }
-    content.child(body)
+    content.child(body.disabled(
+        s.loading_since.is_some() && !matches!(s.tab, Tab::Profile | Tab::Sync | Tab::Allowances),
+    ))
 }
 
 fn view(s: &App, cx: &mut Cx<App>) -> El {
@@ -4004,6 +4052,8 @@ mod tests {
             allowance_error: None,
             scanning: false,
             loading: false,
+            loading_since: None,
+            recent_reports: Vec::new(),
             error: None,
             jobs: job_tx,
             inbox: msg_rx,
@@ -4148,7 +4198,7 @@ mod tests {
         app.select_tab(Tab::Profile);
         assert!(matches!(jobs.try_recv(), Ok(Job::Profile(None))));
         let stats = wt_store::report::ProfileStats {
-            daily: fixture(365, 9000).daily,
+            daily: fixture(365, 9000).daily.into_iter().rev().collect(),
             ..Default::default()
         };
         msgs.send(Msg::Profile(None, Ok(Box::new(stats)))).unwrap();
@@ -4190,17 +4240,21 @@ mod tests {
         assert!(matches!(jobs.try_recv(), Ok(Job::Profile(Some(device))) if device == id));
         msgs.send(Msg::Profile(None, Ok(Box::default()))).unwrap();
         rt.state.drain();
-        assert!(rt.state.profile.stats.is_none());
+        assert!(rt.state.profile.loading_since.is_some());
+        rt.state.profile.loading_since = None;
+        rt.state.profile.stats = None;
         rt.invalidate();
         rt.frame(0.128);
         assert!(rt.find("state-loading").is_some());
         assert!(rt.find("profile-preview").is_none());
         rt.click("profile-all");
         assert!(matches!(jobs.try_recv(), Ok(Job::Profile(None))));
+        assert!(rt.state.profile.loading_since.is_none());
+        assert!(rt.state.profile.stats.is_some());
         msgs.send(Msg::Profile(Some(id), Ok(Box::default())))
             .unwrap();
         rt.state.drain();
-        assert!(rt.state.profile.stats.is_none());
+        assert!(matches!(&rt.state.profile.stats, Some(Ok(stats)) if !stats.daily.is_empty()));
         msgs.send(Msg::Profile(None, Ok(Box::default()))).unwrap();
         rt.state.drain();
         rt.invalidate();
@@ -4285,8 +4339,9 @@ mod tests {
             _ => panic!("expected a Load job for 7 days"),
         }
         rt.frame(0.016);
-        // Stale 30-day report must not satisfy the 7-day picker.
-        assert!(rt.presented("state-loading").is_some());
+        assert!(rt.state.report_current().is_none());
+        assert!(rt.find("state-loading").is_none());
+        assert!(rt.find("stat-tokens").is_some());
         msgs.send(Msg::Loaded(Box::new(fixture(7, 600)))).unwrap();
         assert!(rt.state.drain());
         assert!(!rt.state.loading);
@@ -4456,6 +4511,8 @@ mod tests {
         msgs.send(Msg::Loaded(Box::new(fixture(30, 7152)))).unwrap();
         assert!(rt.state.drain());
         assert!(rt.state.loading);
+        rt.state.loading_since = None;
+        rt.invalidate();
         rt.frame(0.032);
         assert!(rt.presented("state-loading").is_some());
         let mut scoped = fixture(30, 7152);
@@ -4474,11 +4531,33 @@ mod tests {
     }
 
     #[test]
+    fn revisiting_a_loaded_range_uses_its_snapshot_immediately() {
+        let (mut app, _jobs, msgs) = test_app(fixture(30, 7152));
+        app.set_period(7);
+        msgs.send(Msg::Loaded(Box::new(fixture(7, 600)))).unwrap();
+        app.drain();
+        app.set_period(30);
+        assert_eq!(app.report_current().unwrap().totals.calls, 7152);
+        assert!(app.loading_since.is_none());
+        app.set_period(7);
+        assert_eq!(app.report_current().unwrap().totals.calls, 600);
+        msgs.send(Msg::Scanned(ScanInfo {
+            inserted: 1,
+            ..Default::default()
+        }))
+        .unwrap();
+        app.drain();
+        app.set_period(30);
+        assert!(app.report_current().is_none());
+        assert!(app.loading_since.is_some());
+    }
+
+    #[test]
     fn switching_devices_keeps_filters_and_replaces_old_usage_on_each_tab() {
         let (mut app, _jobs, _msgs) = test_app(fixture(30, 7152));
         app.set_filter_device(Some("dev-mac".into()));
-        app.set_filter_device(None);
         assert!(app.report_current().is_none());
+        app.loading_since = None;
         let mut rt = Runtime::new(app, view, (900.0, 680.0), env());
         for (i, tab) in [
             Tab::Overview,
