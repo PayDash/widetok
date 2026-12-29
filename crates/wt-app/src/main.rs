@@ -8,6 +8,7 @@
 
 mod allowance_ui;
 mod icons;
+mod loading;
 mod marks;
 mod profile;
 mod sessions;
@@ -284,6 +285,9 @@ impl App {
     }
 
     fn report_current(&self) -> Option<&Report> {
+        if self.loading {
+            return None;
+        }
         let query = self.query();
         self.report.as_ref().filter(|r| r.matches(&query))
     }
@@ -299,7 +303,13 @@ impl App {
     }
 
     fn load_profile(&mut self) {
-        let _ = self.jobs.send(Job::Profile(self.profile.device.clone()));
+        if self
+            .jobs
+            .send(Job::Profile(self.profile.device.clone()))
+            .is_err()
+        {
+            self.profile.stats = Some(Err("Background worker is not running.".into()));
+        }
     }
 
     fn load_sessions(&mut self, page: usize) {
@@ -321,6 +331,7 @@ impl App {
         self.session_page = 0;
         self.session_results = None;
         self.loading = true;
+        self.error = None;
         if self
             .jobs
             .send(Job::Load {
@@ -3465,18 +3476,7 @@ fn devices_tab(r: &Report, s: &App, p: &Pal) -> El {
 // Frame assembly
 // ---------------------------------------------------------------------------
 
-fn placeholder(
-    s: &App,
-    key: &'static str,
-    title: &str,
-    body: String,
-    loading: bool,
-    p: &Pal,
-) -> El {
-    let mut logo = logo_el(s, 64.0, p);
-    if loading {
-        logo = logo.looping(LoopSpec::opacity(1.8, 0.0, 0.5, 1.0));
-    }
+fn placeholder(s: &App, key: &'static str, title: &str, body: String, p: &Pal) -> El {
     glass(22.0, p.primary, p)
         .key(key)
         .w_full()
@@ -3485,7 +3485,7 @@ fn placeholder(
         .items_center()
         .justify_center()
         .gap(14.0)
-        .child(logo)
+        .child(logo_el(s, 64.0, p))
         .child(
             text(title)
                 .font(TextStyle::new(22.0, 600.0).tracking(-0.4))
@@ -3510,25 +3510,8 @@ fn content_el(s: &App, p: &Pal, narrow: bool) -> El {
         _ if s.tab == Tab::Allowances => allowance_ui::view(s, p),
         Some(r) if s.tab == Tab::Sessions => sessions::view(r, s, p),
         None => match &s.error {
-            Some(err) => placeholder(
-                s,
-                "state-error",
-                "Could not load usage",
-                tail(err, 180),
-                false,
-                p,
-            ),
-            None => placeholder(
-                s,
-                "state-loading",
-                "Reading local usage…",
-                format!(
-                    "Scanning agent logs for the last {} days. First launches can take a few seconds.",
-                    s.period
-                ),
-                true,
-                p,
-            ),
+            Some(err) => placeholder(s, "state-error", "Could not load usage", tail(err, 180), p),
+            None => loading::view(s.tab, p, narrow),
         },
         Some(r) if r.totals.calls == 0 => placeholder(
             s,
@@ -3538,7 +3521,6 @@ fn content_el(s: &App, p: &Pal, narrow: bool) -> El {
                 "No usage found between {} and {}. Run an agent, then press Scan now.",
                 r.from_day, r.to_day
             ),
-            false,
             p,
         ),
         Some(r) => match s.tab {
@@ -4209,6 +4191,22 @@ mod tests {
         msgs.send(Msg::Profile(None, Ok(Box::default()))).unwrap();
         rt.state.drain();
         assert!(rt.state.profile.stats.is_none());
+        rt.invalidate();
+        rt.frame(0.128);
+        assert!(rt.find("state-loading").is_some());
+        assert!(rt.find("profile-preview").is_none());
+        rt.click("profile-all");
+        assert!(matches!(jobs.try_recv(), Ok(Job::Profile(None))));
+        msgs.send(Msg::Profile(Some(id), Ok(Box::default())))
+            .unwrap();
+        rt.state.drain();
+        assert!(rt.state.profile.stats.is_none());
+        msgs.send(Msg::Profile(None, Ok(Box::default()))).unwrap();
+        rt.state.drain();
+        rt.invalidate();
+        rt.frame(0.016);
+        assert!(rt.find("state-loading").is_none());
+        assert!(rt.find("profile-preview").is_some());
     }
 
     #[test]
@@ -4473,6 +4471,35 @@ mod tests {
         assert_eq!(rt.state.filter_device, None);
         rt.click("filter-agent-all");
         assert_eq!(rt.state.filter_agent, None);
+    }
+
+    #[test]
+    fn switching_devices_keeps_filters_and_replaces_old_usage_on_each_tab() {
+        let (mut app, _jobs, _msgs) = test_app(fixture(30, 7152));
+        app.set_filter_device(Some("dev-mac".into()));
+        app.set_filter_device(None);
+        assert!(app.report_current().is_none());
+        let mut rt = Runtime::new(app, view, (900.0, 680.0), env());
+        for (i, tab) in [
+            Tab::Overview,
+            Tab::Agents,
+            Tab::Models,
+            Tab::Projects,
+            Tab::Devices,
+            Tab::Tools,
+            Tab::Sessions,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rt.state.tab = tab;
+            rt.invalidate();
+            rt.frame(i as f64 * 0.016);
+            assert!(rt.find("state-loading").is_some(), "{tab:?}");
+            assert!(rt.find("filter-device-all").is_some());
+            assert!(rt.find("filter-device-dev-mac").is_some());
+            assert!(rt.find("stat-tokens").is_none());
+        }
     }
 
     #[test]

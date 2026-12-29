@@ -820,7 +820,15 @@ fn insights(title: &'static str, rows: impl Iterator<Item = (String, String)>, p
     body
 }
 
-fn dashboard(s: &App, stats: &ProfileStats, p: &Pal, narrow: bool) -> El {
+fn select_device(s: &mut App, device: Option<String>) {
+    if s.profile.device != device {
+        s.profile.device = device;
+        s.profile.stats = None;
+        s.load_profile();
+    }
+}
+
+fn toolbar(s: &App, p: &Pal) -> El {
     let profile = &s.profile;
     let mut devices = row()
         .grow(1.0)
@@ -833,11 +841,7 @@ fn dashboard(s: &App, stats: &ProfileStats, p: &Pal, narrow: bool) -> El {
             "All devices".into(),
             profile.device.is_none(),
             p.primary,
-            |s, _| {
-                s.profile.device = None;
-                s.profile.stats = None;
-                s.load_profile();
-            },
+            |s, _| select_device(s, None),
             p,
         ));
     if let Some(report) = &s.report {
@@ -848,15 +852,44 @@ fn dashboard(s: &App, stats: &ProfileStats, p: &Pal, narrow: bool) -> El {
                 device_label(d, true),
                 profile.device.as_ref() == Some(&id),
                 p.primary,
-                move |s, _| {
-                    s.profile.device = Some(id.clone());
-                    s.profile.stats = None;
-                    s.load_profile();
-                },
+                move |s, _| select_device(s, Some(id.clone())),
                 p,
             ));
         }
     }
+    row()
+        .key("profile-toolbar")
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .child(devices)
+        .child(ghost(
+            "profile-edit",
+            "Edit profile",
+            p.text,
+            |s, _| {
+                s.profile.draft = Some(Draft::edit(&s.profile));
+                s.profile.message.clear();
+            },
+            p,
+        ))
+        .child(if matches!(profile.stats, Some(Ok(_))) {
+            primary(
+                "profile-preview",
+                "Preview & share",
+                |s, _| {
+                    s.profile.preview = true;
+                    s.profile.message.clear();
+                },
+                p,
+            )
+        } else {
+            loading::block(p, 130.0, 40.0).key("profile-preview-pending")
+        })
+}
+
+fn dashboard(s: &App, stats: &ProfileStats, p: &Pal, narrow: bool) -> El {
+    let profile = &s.profile;
     let agents = insights(
         "Top agents",
         stats
@@ -901,32 +934,7 @@ fn dashboard(s: &App, stats: &ProfileStats, p: &Pal, narrow: bool) -> El {
     col()
         .w_full()
         .gap(16.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(10.0)
-                .child(devices)
-                .child(ghost(
-                    "profile-edit",
-                    "Edit profile",
-                    p.text,
-                    |s, _| {
-                        s.profile.draft = Some(Draft::edit(&s.profile));
-                        s.profile.message.clear();
-                    },
-                    p,
-                ))
-                .child(primary(
-                    "profile-preview",
-                    "Preview & share",
-                    |s, _| {
-                        s.profile.preview = true;
-                        s.profile.message.clear();
-                    },
-                    p,
-                )),
-        )
+        .child(toolbar(s, p))
         .child(
             card("profile-overview", p.primary, p)
                 .gap(20.0)
@@ -944,13 +952,17 @@ pub(super) fn view(s: &App, p: &Pal, narrow: bool) -> El {
         (Some(draft), _) => editor(s, draft, p),
         (_, Some(Ok(stats))) if profile.preview => preview(s, stats, p),
         (_, Some(Ok(stats))) => dashboard(s, stats, p, narrow),
-        (_, Some(Err(e))) => empty_note(e, p),
-        _ => empty_note("Loading lifetime usage…", p),
+        (_, Some(Err(e))) => col().gap(16.0).child(toolbar(s, p)).child(empty_note(e, p)),
+        _ => col()
+            .gap(16.0)
+            .child(toolbar(s, p))
+            .child(loading::view(Tab::Profile, p, narrow)),
     };
     let mut page = col().key("tab-profile").w_full().gap(12.0);
     if !profile.message.is_empty() {
         page = page.child(
             text(&profile.message)
+                .key("profile-status")
                 .font(st_name())
                 .color(p.text_secondary)
                 .wrap(),
