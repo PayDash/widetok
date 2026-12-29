@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use wt_core::UsageRecord;
+use wt_core::{ToolUse, UsageRecord};
 
 pub mod claude;
 pub mod codex;
@@ -117,6 +117,66 @@ pub(crate) fn s(v: Option<&serde_json::Value>) -> &str {
     v.and_then(|x| x.as_str()).unwrap_or("")
 }
 
+fn skill_path(path: &str) -> Option<&str> {
+    let mut parts = path.rsplit(['/', '\\']);
+    if parts.next() != Some("SKILL.md") {
+        return None;
+    }
+    parts
+        .next()
+        .filter(|name| !name.is_empty() && !matches!(*name, "." | ".."))
+}
+
+/// Recognize an explicit read of a skill definition, never a mention in prose,
+/// a search, or a command that writes to the file.
+fn shell_skill(cmd: &str) -> Option<&str> {
+    if cmd.contains([';', '|', '&', '>', '<', '\n', '$', '`']) {
+        return None;
+    }
+    let mut words = cmd.split_whitespace();
+    let mut command = words.next()?;
+    if command == "rtk" {
+        command = words.next()?;
+        if command == "proxy" {
+            command = words.next()?;
+        }
+    }
+    if !matches!(
+        command,
+        "cat" | "head" | "tail" | "bat" | "read" | "Get-Content" | "sed"
+    ) {
+        return None;
+    }
+    let path = words.last()?.trim_matches(['\'', '"']);
+    skill_path(path)
+}
+
+/// Extract only a display name from a structured invocation. Never store the arguments.
+fn tool(name: &str, input: &serde_json::Value) -> ToolUse {
+    let arg = match name {
+        "Skill" | "skill" => input.get("skill").or_else(|| input.get("name")),
+        "Task" | "Agent" => input.get("subagent_type"),
+        "Bash" | "bash" | "shell" => {
+            if let Some(skill) = shell_skill(s(input.get("command"))) {
+                return ToolUse::classify("Skill", Some(skill));
+            }
+            input.get("command")
+        }
+        "read" | "Read" | "read_file" => {
+            let path = s(input
+                .get("file_path")
+                .or_else(|| input.get("filePath"))
+                .or_else(|| input.get("path")));
+            if let Some(skill) = skill_path(path) {
+                return ToolUse::classify("Skill", Some(skill));
+            }
+            None
+        }
+        _ => None,
+    };
+    ToolUse::classify(name, arg.and_then(|v| v.as_str()))
+}
+
 pub(crate) fn iso_ms(v: Option<&serde_json::Value>) -> Option<i64> {
     let raw = v.and_then(|x| x.as_str())?;
     chrono::DateTime::parse_from_rfc3339(raw)
@@ -143,5 +203,34 @@ pub(crate) mod testutil {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+}
+
+#[cfg(test)]
+mod skill_tests {
+    use super::*;
+
+    #[test]
+    fn detects_explicit_reads_only() {
+        assert_eq!(
+            shell_skill("rtk proxy cat /tmp/skills/review/SKILL.md"),
+            Some("review")
+        );
+        assert_eq!(
+            shell_skill("sed -n '1,50p' ./skills/docs/SKILL.md"),
+            Some("docs")
+        );
+        assert_eq!(shell_skill("echo /tmp/skills/review/SKILL.md"), None);
+        assert_eq!(shell_skill("cat foo > /tmp/skills/review/SKILL.md"), None);
+        assert_eq!(
+            shell_skill("rg -n 'skill' /tmp/skills/review/SKILL.md"),
+            None
+        );
+        let read = tool(
+            "Read",
+            &serde_json::json!({"file_path":r"C:\skills\design\SKILL.md"}),
+        );
+        assert_eq!(read.name, "design");
+        assert_eq!(read.kind, wt_core::ToolKind::Skill);
     }
 }

@@ -4,7 +4,7 @@
 
 use crate::{Parser, epoch_ms, for_each_line, home, jsonl_files, parse_json, s, u};
 use std::path::{Path, PathBuf};
-use wt_core::{ToolUse, UsageRecord, record_id};
+use wt_core::{UsageRecord, record_id};
 
 pub struct Omp;
 pub struct Pi;
@@ -104,18 +104,11 @@ fn parse_file(agent: &'static str, path: &Path) -> Result<Vec<UsageRecord>, Stri
                         if t == "toolCall" || t == "tool_use" || t == "tool_call" {
                             let name = s(item.get("name"));
                             if !name.is_empty() {
-                                let arg = item
+                                let input = item
                                     .get("arguments")
-                                    .and_then(|a| a.get("skill").or_else(|| a.get("subagent_type")))
-                                    .and_then(|v| v.as_str())
-                                    .or_else(|| {
-                                        item.get("input")
-                                            .and_then(|a| {
-                                                a.get("skill").or_else(|| a.get("subagent_type"))
-                                            })
-                                            .and_then(|v| v.as_str())
-                                    });
-                                tools.push(ToolUse::classify(name, arg));
+                                    .or_else(|| item.get("input"))
+                                    .unwrap_or(&serde_json::Value::Null);
+                                tools.push(crate::tool(name, input));
                             }
                         }
                     }
@@ -159,6 +152,9 @@ impl Parser for Omp {
     fn id(&self) -> &'static str {
         "omp"
     }
+    fn version(&self) -> u32 {
+        3
+    }
     fn files(&self) -> Vec<PathBuf> {
         list("omp")
     }
@@ -170,6 +166,9 @@ impl Parser for Omp {
 impl Parser for Pi {
     fn id(&self) -> &'static str {
         "pi"
+    }
+    fn version(&self) -> u32 {
+        3
     }
     fn files(&self) -> Vec<PathBuf> {
         list("pi")

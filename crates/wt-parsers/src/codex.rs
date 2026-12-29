@@ -139,7 +139,7 @@ impl Parser for Codex {
     }
 
     fn version(&self) -> u32 {
-        3
+        4
     }
 
     fn files(&self) -> Vec<PathBuf> {
@@ -194,17 +194,22 @@ impl Parser for Codex {
                             let args = pl.get("arguments").and_then(|a| a.as_str());
                             Some(if is_shell {
                                 let cmd = args.and_then(extract_cmd);
-                                ToolUse {
-                                    kind: ToolKind::Shell,
-                                    name: cmd
-                                        .as_deref()
-                                        .and_then(wt_core::first_word)
-                                        .unwrap_or(name)
-                                        .to_string(),
-                                    server: None,
+                                if let Some(skill) = cmd.as_deref().and_then(crate::shell_skill) {
+                                    ToolUse::classify("Skill", Some(skill))
+                                } else {
+                                    ToolUse {
+                                        kind: ToolKind::Shell,
+                                        name: cmd
+                                            .as_deref()
+                                            .and_then(wt_core::first_word)
+                                            .unwrap_or(name)
+                                            .to_string(),
+                                        server: None,
+                                    }
                                 }
                             } else {
-                                ToolUse::classify(name, None)
+                                let input = args.and_then(parse_json).unwrap_or_default();
+                                crate::tool(name, &input)
                             })
                         }
                         "custom_tool_call" => Some(ToolUse::classify(s(pl.get("name")), None)),
@@ -282,11 +287,12 @@ impl Parser for Codex {
 fn extract_cmd(args: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(args).ok()?;
     if let Some(arr) = v.get("cmd").and_then(|c| c.as_array()) {
-        return arr
-            .iter()
-            .filter_map(|x| x.as_str())
-            .next()
-            .map(str::to_string);
+        return Some(
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
     }
     v.get("command")
         .or_else(|| v.get("cmd"))

@@ -212,7 +212,7 @@ pub struct SyncRecord {
     pub tools: Vec<SyncTool>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncTool {
     pub kind: String,
     pub name: String,
@@ -2038,6 +2038,99 @@ fn import_one(
 // Store-side persistence
 // ---------------------------------------------------------------------------
 
+fn read_tools(conn: &rusqlite::Connection, id: &str) -> Result<Vec<SyncTool>, String> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT kind, name, server, count FROM turn_tools WHERE usage_id = ?1 ORDER BY ord",
+        )
+        .map_err(|e| e.to_string())?;
+    let items = stmt
+        .query_map([id], |r| {
+            Ok(SyncTool {
+                kind: r.get(0)?,
+                name: r.get(1)?,
+                server: r.get(2)?,
+                count: r.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    items.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
+pub(crate) fn tool_counts(tools: &[wt_core::ToolUse]) -> Vec<SyncTool> {
+    wt_core::ToolUse::dedupe(tools.to_vec())
+        .into_iter()
+        .map(|(tool, count)| SyncTool {
+            kind: tool.kind.as_str().into(),
+            name: tool.name,
+            server: tool.server,
+            count: u64::from(count),
+        })
+        .collect()
+}
+
+fn named_calls(tools: &[SyncTool]) -> u64 {
+    tools
+        .iter()
+        .filter(|t| {
+            t.kind == "skill"
+                && !t.name.trim().is_empty()
+                && !t.name.eq_ignore_ascii_case("unknown")
+        })
+        .map(|t| t.count.min(1_000_000))
+        .sum()
+}
+
+/// Replayed frames and rescans may supply names missing from the original turn.
+/// Only the owning device can improve its metadata and older copies cannot undo it.
+pub(crate) fn upgrade_skills(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    device: &str,
+    tools: &[SyncTool],
+) -> Result<bool, String> {
+    let named = named_calls(tools);
+    let owns = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM usage WHERE id = ?1 AND device_id = ?2)",
+            params![id, device],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !owns {
+        return Ok(false);
+    }
+    let old = read_tools(tx, id)?;
+    let legacy = old.iter().any(|t| t.kind == "tool" && t.name == "skill");
+    let resolved_legacy = legacy && !tools.iter().any(|t| t.kind == "tool" && t.name == "skill");
+    if named <= named_calls(&old) && !resolved_legacy {
+        return Ok(false);
+    }
+    tx.execute("DELETE FROM turn_tools WHERE usage_id = ?1", [id])
+        .map_err(|e| e.to_string())?;
+    write_tools(tx, id, tools)?;
+    Ok(true)
+}
+
+fn write_tools(tx: &rusqlite::Transaction<'_>, id: &str, tools: &[SyncTool]) -> Result<(), String> {
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO turn_tools(usage_id, ord, kind, name, server, count) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+    ).map_err(|e| e.to_string())?;
+    for (ord, tool) in tools.iter().take(256).enumerate() {
+        insert
+            .execute(params![
+                id,
+                ord as i64,
+                bounded(&tool.kind, 16),
+                bounded(&tool.name, 120),
+                tool.server.as_deref().map(|s| bounded(s, 120)),
+                tool.count.min(1_000_000) as i64
+            ])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn remote_device_count(&self) -> usize {
         self.conn()
@@ -2104,24 +2197,8 @@ impl Store {
             .map_err(|e| e.to_string())?;
         let mut records: Vec<SyncRecord> =
             rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
-        let mut tools = self
-            .conn()
-            .prepare(
-                "SELECT kind, name, server, count FROM turn_tools WHERE usage_id = ?1 ORDER BY ord",
-            )
-            .map_err(|e| e.to_string())?;
         for rec in &mut records {
-            let items = tools
-                .query_map(params![rec.id], |r| {
-                    Ok(SyncTool {
-                        kind: r.get(0)?,
-                        name: r.get(1)?,
-                        server: r.get(2)?,
-                        count: r.get::<_, i64>(3)? as u64,
-                    })
-                })
-                .map_err(|e| e.to_string())?;
-            rec.tools = items.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+            rec.tools = read_tools(self.conn(), &rec.id)?;
         }
         Ok(records)
     }
@@ -2195,12 +2272,6 @@ impl Store {
                      ON CONFLICT(project_id) DO UPDATE SET label = excluded.label",
                 )
                 .map_err(|e| e.to_string())?;
-            let mut ins_tool = tx
-                .prepare(
-                    "INSERT OR REPLACE INTO turn_tools(usage_id, ord, kind, name, server, count)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )
-                .map_err(|e| e.to_string())?;
             for rec in &frame.records {
                 if rec.id.is_empty() || rec.id.len() > 64 {
                     continue;
@@ -2233,21 +2304,15 @@ impl Store {
                         .map_err(|e| e.to_string())?;
                 }
                 if changed == 0 {
+                    if named_calls(&rec.tools) > 0
+                        && upgrade_skills(&tx, &rec.id, &frame.device_id, &rec.tools)?
+                    {
+                        inserted += 1;
+                    }
                     continue;
                 }
                 inserted += 1;
-                for (ord, tool) in rec.tools.iter().take(256).enumerate() {
-                    ins_tool
-                        .execute(params![
-                            rec.id,
-                            ord as i64,
-                            bounded(&tool.kind, 16),
-                            bounded(&tool.name, 120),
-                            tool.server.as_deref().map(|s| bounded(s, 120)),
-                            tool.count.min(1_000_000) as i64
-                        ])
-                        .map_err(|e| e.to_string())?;
-                }
+                write_tools(&tx, &rec.id, &rec.tools)?;
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
@@ -2345,6 +2410,54 @@ mod tests {
             reasoning: 0,
             reported_cost_micros: Some(1_500),
             tools: vec![wt_core::ToolUse::classify("Read", None)],
+        }
+    }
+
+    #[test]
+    fn skill_backfill_repairs_existing_turns_once_and_keeps_usage_totals() {
+        let mut local = Store::open(Path::new(":memory:")).unwrap();
+        let mut peer = Store::open(Path::new(":memory:")).unwrap();
+        let device = local.device_id().to_string();
+        let mut item = rec("turn", now_ms(), 100);
+        item.tools = vec![wt_core::ToolUse::classify("Skill", None)];
+        let pricing = Pricing::bundled();
+        local
+            .apply_records("codex", std::slice::from_ref(&item), &pricing)
+            .unwrap();
+        let mut frame = Frame {
+            v: 1,
+            device_id: device.clone(),
+            device_name: "Test".into(),
+            platform: "test".into(),
+            exported_at_ms: now_ms(),
+            records: local.pending_export(&device, 10).unwrap(),
+        };
+        peer.import_frame(&frame).unwrap();
+        assert_eq!(peer.profile(None).unwrap().unnamed_skills, 1);
+        local.mark_exported(&[item.id.clone()]).unwrap();
+        item.tools = vec![wt_core::ToolUse::classify("Skill", Some("docs")); 2];
+        assert_eq!(
+            local
+                .apply_records("codex", std::slice::from_ref(&item), &pricing)
+                .unwrap(),
+            0
+        );
+        let updated = local.pending_export(&device, 10).unwrap();
+        assert_eq!(updated.len(), 1);
+        let old = std::mem::replace(&mut frame.records, updated);
+        assert_eq!(peer.import_frame(&frame).unwrap(), 1);
+        assert_eq!(peer.import_frame(&frame).unwrap(), 0);
+        frame.records = old;
+        assert_eq!(peer.import_frame(&frame).unwrap(), 0);
+        local.mark_exported(&[item.id.clone()]).unwrap();
+        local.apply_records("codex", &[item], &pricing).unwrap();
+        assert!(local.pending_export(&device, 10).unwrap().is_empty());
+        for store in [local, peer] {
+            let profile = store.profile(None).unwrap();
+            assert_eq!(profile.totals.calls, 1);
+            assert_eq!(profile.totals.tokens, 110);
+            assert_eq!(profile.skills, [("docs".to_string(), 2)]);
+            assert_eq!(profile.unnamed_skills, 0);
         }
     }
 

@@ -24,6 +24,9 @@ impl Parser for OpenCode {
         "opencode"
     }
 
+    fn version(&self) -> u32 {
+        3
+    }
     fn files(&self) -> Vec<PathBuf> {
         let dir = data_dir();
         let prefix = std::env::var("OPENCODE_DB_PREFIX").unwrap_or_else(|_| "opencode".to_string());
@@ -66,6 +69,35 @@ impl Parser for OpenCode {
     }
 }
 
+fn message_tools(data: &serde_json::Value) -> Vec<ToolUse> {
+    data.get("content")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|item| s(item.get("type")) == "tool")
+        .filter_map(tool_part)
+        .collect()
+}
+
+fn tool_part(item: &serde_json::Value) -> Option<ToolUse> {
+    let name = s(item.get("name").or_else(|| item.get("tool")));
+    if name.is_empty() {
+        return None;
+    }
+    let state = &item["state"];
+    if name.eq_ignore_ascii_case("skill") {
+        let status = s(state.get("status"));
+        if !status.is_empty() && status != "completed" {
+            return None;
+        }
+        let resolved = s(state["metadata"].get("name"));
+        if !resolved.is_empty() {
+            return Some(ToolUse::classify("Skill", Some(resolved)));
+        }
+    }
+    Some(crate::tool(name, &state["input"]))
+}
+
 impl OpenCode {
     fn parse_v2(&self, con: &Connection) -> Result<Vec<UsageRecord>, String> {
         let mut stmt = con
@@ -88,15 +120,15 @@ impl OpenCode {
             .map_err(|e| format!("session_message: {e}"))?;
 
         let mut out = Vec::new();
+        let mut pending: std::collections::HashMap<String, Vec<ToolUse>> =
+            std::collections::HashMap::new();
         for row in rows {
             let (mid, sid, created, data_raw, dir) =
                 row.map_err(|e| format!("message row: {e}"))?;
             let Some(d) = parse_json(&data_raw) else {
                 continue;
             };
-            let Some(tok) = d.get("tokens").filter(|t| t.is_object()) else {
-                continue;
-            };
+            let tok = &d["tokens"];
             let input = u(tok.get("input"));
             let output = u(tok.get("output"));
             let reasoning = u(tok.get("reasoning"));
@@ -104,6 +136,12 @@ impl OpenCode {
             let cr = u(cache.and_then(|c| c.get("read")));
             let cw = u(cache.and_then(|c| c.get("write")));
             if input + output + cr + cw == 0 {
+                // A tool-only response can carry no billed tokens. Keep its skill calls
+                // with the next billed response in the same session.
+                let skills = message_tools(&d)
+                    .into_iter()
+                    .filter(|t| t.kind == wt_core::ToolKind::Skill);
+                pending.entry(sid).or_default().extend(skills);
                 continue;
             }
             let ts = d
@@ -118,21 +156,9 @@ impl OpenCode {
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| "unknown".to_string());
             let cost = f(d.get("cost")).map(|c| (c * 1e6).round() as i64);
-            let mut tools = Vec::new();
-            if let Some(items) = d.get("content").and_then(|c| c.as_array()) {
-                for item in items {
-                    if s(item.get("type")) == "tool" {
-                        let name = s(item.get("name"));
-                        if !name.is_empty() {
-                            let arg = item
-                                .get("state")
-                                .and_then(|st| st.get("input"))
-                                .and_then(|i| i.get("skill"))
-                                .and_then(|v| v.as_str());
-                            tools.push(ToolUse::classify(name, arg));
-                        }
-                    }
-                }
+            let mut tools = message_tools(&d);
+            if let Some(extra) = pending.remove(&sid) {
+                tools.extend(extra);
             }
             out.push(UsageRecord {
                 id: record_id(&["opencode", &mid]),
@@ -151,6 +177,11 @@ impl OpenCode {
                 tools,
             });
         }
+        for record in out.iter_mut().rev() {
+            if let Some(extra) = pending.remove(&record.session_id) {
+                record.tools.extend(extra);
+            }
+        }
         Ok(out)
     }
 
@@ -168,6 +199,16 @@ impl OpenCode {
                 ))
             })
             .map_err(|e| format!("message: {e}"))?;
+        let mut parts = std::collections::HashMap::<String, Vec<ToolUse>>::new();
+        if let Ok(mut stmt) = con.prepare("SELECT message_id, data FROM part WHERE json_valid(data) AND json_extract(data, '$.type') = 'tool'") {
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+            for row in rows {
+                let (mid, raw) = row.map_err(|e| e.to_string())?;
+                if let Some(item) = parse_json(&raw).and_then(|part| tool_part(&part)) {
+                    parts.entry(mid).or_default().push(item);
+                }
+            }
+        }
         let mut out = Vec::new();
         for row in rows {
             let (mid, sid, raw) = row.map_err(|e| format!("message row: {e}"))?;
@@ -203,7 +244,7 @@ impl OpenCode {
                 id: record_id(&["opencode", &mid]),
                 agent: "opencode",
                 session_id: sid,
-                turn_key: mid,
+                turn_key: mid.clone(),
                 ts_ms: ts,
                 project_path: None,
                 model_raw: model,
@@ -213,7 +254,7 @@ impl OpenCode {
                 cache_write: cw,
                 reasoning,
                 reported_cost_micros: cost,
-                tools: Vec::new(),
+                tools: parts.remove(&mid).unwrap_or_else(|| message_tools(&d)),
             });
         }
         Ok(out)
@@ -223,6 +264,21 @@ impl OpenCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_metadata_beats_the_input_id_and_failed_calls_are_skipped() {
+        let data = serde_json::json!({"content":[
+            {"type":"tool","name":"skill","state":{"status":"completed","input":{"id":"id-1"},"metadata":{"name":"docs"}}},
+            {"type":"tool","name":"skill","state":{"status":"completed","input":{"name":"design"}}},
+            {"type":"tool","name":"skill","state":{"status":"error","input":{"name":"failed"}}},
+            {"type":"tool","name":"skill","state":{"status":"running","input":{"name":"pending"}}}
+        ]});
+        let tools = message_tools(&data);
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].name, "docs");
+        assert_eq!(tools[1].name, "design");
+        assert!(tools.iter().all(|t| t.kind == wt_core::ToolKind::Skill));
+    }
 
     #[test]
     fn v2_session_message_is_parsed_with_tools() {

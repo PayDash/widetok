@@ -19,6 +19,9 @@ impl Parser for Claude {
         "claude-code"
     }
 
+    fn version(&self) -> u32 {
+        3
+    }
     fn files(&self) -> Vec<PathBuf> {
         jsonl_files(&config_root().join("projects"), &|name| {
             name.ends_with(".jsonl")
@@ -70,15 +73,11 @@ impl Parser for Claude {
                     if name.is_empty() {
                         continue;
                     }
-                    let arg = item
-                        .get("input")
-                        .and_then(|i| {
-                            i.get("skill")
-                                .or_else(|| i.get("subagent_type"))
-                                .or_else(|| i.get("command"))
-                        })
-                        .and_then(|v| v.as_str());
-                    tools.push(wt_core::ToolUse::classify(name, arg));
+                    let input = item
+                        .get("arguments")
+                        .or_else(|| item.get("input"))
+                        .unwrap_or(&serde_json::Value::Null);
+                    tools.push(crate::tool(name, input));
                 }
             }
             let session_id = s(o.get("sessionId")).to_string();

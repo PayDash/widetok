@@ -70,7 +70,14 @@ impl ToolUse {
             };
         }
         match name {
-            "Skill" => ToolUse::new(ToolKind::Skill, arg.unwrap_or("unknown")),
+            "Skill" | "skill" => ToolUse::new(
+                ToolKind::Skill,
+                arg.map(str::trim)
+                    .filter(|name| {
+                        !name.is_empty() && name.len() <= 120 && !name.chars().any(char::is_control)
+                    })
+                    .unwrap_or("unknown"),
+            ),
             "Task" | "Agent" => ToolUse::new(ToolKind::Subagent, arg.unwrap_or("agent")),
             "Bash" | "bash" | "shell" => ToolUse::new(
                 ToolKind::Shell,

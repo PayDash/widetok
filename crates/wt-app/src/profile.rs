@@ -873,6 +873,16 @@ fn dashboard(s: &App, stats: &ProfileStats, p: &Pal, narrow: bool) -> El {
         stats.skills.iter().map(|(k, n)| (k.clone(), fmt_int(*n))),
         p,
     );
+    let skills = if stats.unnamed_skills > 0 {
+        skills.child(
+            text(format!("{} unnamed calls", fmt_int(stats.unnamed_skills)))
+                .font(st_caption())
+                .color(p.text_muted)
+                .help("The source did not include a skill name for these calls."),
+        )
+    } else {
+        skills
+    };
     let lists = if narrow {
         col()
             .gap(14.0)

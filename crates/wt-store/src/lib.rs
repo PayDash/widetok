@@ -365,6 +365,18 @@ impl Store {
     ) -> Result<usize, String> {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         let mut inserted = 0usize;
+        // Prior OpenCode scans treated the tool name "skill" as a generic tool,
+        // including failed calls. Revisit just those turns even when no skill succeeded.
+        let mut legacy = std::collections::HashSet::new();
+        if agent == "opencode" {
+            let mut stmt = tx
+                .prepare("SELECT usage_id FROM turn_tools WHERE kind = 'tool' AND name = 'skill'")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            legacy = rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+        }
         for rec in records {
             let (cost_micros, cost_source) = match rec.reported_cost_micros {
                 Some(c) => (c, "reported"),
@@ -407,6 +419,21 @@ impl Store {
                 .map_err(|e| e.to_string())?;
             }
             if changed == 0 {
+                if (legacy.contains(&rec.id)
+                    || rec.tools.iter().any(|tool| {
+                        tool.kind == wt_core::ToolKind::Skill && tool.name != "unknown"
+                    }))
+                    && sync::upgrade_skills(
+                        &tx,
+                        &rec.id,
+                        &self.device_id,
+                        &sync::tool_counts(&rec.tools),
+                    )?
+                {
+                    // Only corrected records need to be sent again.
+                    tx.execute("DELETE FROM sync_exported WHERE usage_id = ?1", [&rec.id])
+                        .map_err(|e| e.to_string())?;
+                }
                 continue;
             }
             inserted += 1;

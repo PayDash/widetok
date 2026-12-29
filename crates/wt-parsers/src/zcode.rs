@@ -15,6 +15,9 @@ impl Parser for ZCode {
         "zcode"
     }
 
+    fn version(&self) -> u32 {
+        3
+    }
     fn files(&self) -> Vec<PathBuf> {
         let root = std::env::var_os("ZCODE_HOME")
             .map(PathBuf::from)
@@ -30,25 +33,48 @@ impl Parser for ZCode {
         )
         .map_err(|e| format!("open: {e}"))?;
 
+        // tool_usage records the invocation, while the matching message part holds
+        // its skill name. Join on both session and call ID, never on turn alone.
+        let mut names = HashMap::new();
+        if let Ok(mut stmt) = con.prepare(
+            "SELECT session_id, json_extract(data, '$.callID'), json_extract(data, '$.state.input.skill')
+             FROM part WHERE json_valid(data) AND json_extract(data, '$.tool') = 'Skill'
+             AND json_type(data, '$.state.input.skill') = 'text' ORDER BY time_updated"
+        ) {
+            let rows = stmt.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?)))
+                .map_err(|e| e.to_string())?;
+            for (sid, call, name) in rows.flatten() {
+                names.insert((sid, call), name);
+            }
+        }
         let mut tools: HashMap<(String, String), Vec<ToolUse>> = HashMap::new();
-        if let Ok(mut stmt) =
-            con.prepare("SELECT session_id, COALESCE(turn_id, ''), tool_name FROM tool_usage")
+        let sql = if con
+            .prepare("SELECT tool_call_id, status FROM tool_usage")
+            .is_ok()
         {
+            "SELECT session_id, COALESCE(turn_id, ''), tool_name, tool_call_id FROM tool_usage
+             WHERE lower(tool_name) != 'skill' OR status = 'completed'"
+        } else {
+            "SELECT session_id, COALESCE(turn_id, ''), tool_name, NULL FROM tool_usage"
+        };
+        if let Ok(mut stmt) = con.prepare(sql) {
             let rows = stmt
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 })
                 .map_err(|e| format!("tool_usage: {e}"))?;
             for row in rows {
-                let (sid, turn, name) = row.map_err(|e| format!("tool_usage row: {e}"))?;
+                let (sid, turn, name, call) = row.map_err(|e| format!("tool_usage row: {e}"))?;
+                let skill = call.and_then(|call| names.remove(&(sid.clone(), call)));
                 tools
                     .entry((sid, turn))
                     .or_default()
-                    .push(ToolUse::classify(&name, None));
+                    .push(ToolUse::classify(&name, skill.as_deref()));
             }
         }
 
@@ -142,6 +168,27 @@ mod tests {
              INSERT INTO tool_usage VALUES ('s1','t1','mcp__docs__search', 1700000000001);",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn skill_names_follow_call_ids_and_skip_failed_calls() {
+        let dir = crate::testutil::temp_dir("zcode-skills");
+        let db = dir.join("db.sqlite");
+        fixture_db(&db);
+        let con = Connection::open(&db).unwrap();
+        con.execute_batch(r#"ALTER TABLE tool_usage ADD COLUMN tool_call_id TEXT;
+            ALTER TABLE tool_usage ADD COLUMN status TEXT;
+            CREATE TABLE part(session_id TEXT, data TEXT, time_updated INTEGER);
+            INSERT INTO part VALUES ('other','{"tool":"Skill","callID":"a","state":{"input":{"skill":"different"}}}',3);
+            INSERT INTO part VALUES ('s1','{"tool":"Skill","callID":"a","state":{"input":{"skill":"docs"}}}',1);
+            INSERT INTO part VALUES ('s1','{"tool":"Skill","callID":"b","state":{"input":{"skill":"bad"}}}',2);
+            INSERT INTO tool_usage VALUES ('s1','t1','Skill',1,'a','completed');
+            INSERT INTO tool_usage VALUES ('s1','t1','Skill',2,'b','failed');"#).unwrap();
+        let records = ZCode.parse(&db).unwrap();
+        assert_eq!(records[0].tools.len(), 3);
+        assert_eq!(records[0].tools[2].name, "docs");
+        drop(con);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

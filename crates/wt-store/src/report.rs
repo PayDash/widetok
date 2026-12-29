@@ -293,6 +293,7 @@ pub struct ProfileStats {
     pub projects: Vec<Row>,
     pub tools: Vec<(String, u64)>,
     pub skills: Vec<(String, u64)>,
+    pub unnamed_skills: u64,
 }
 
 fn calendar_days(first: NaiveDate, days: u32, rows: Vec<DayPoint>) -> Vec<DayPoint> {
@@ -586,15 +587,27 @@ impl Store {
                 self,
                 &format!(
             "SELECT t.name, SUM(t.count) FROM turn_tools t JOIN usage u ON u.id = t.usage_id
-             WHERE {clause} AND t.kind {kind} 'skill'
+             WHERE {clause} AND {kind}
              GROUP BY t.name ORDER BY 2 DESC, 1 LIMIT 5"
         ),
                 &values,
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
         };
-        let tools = top("!=")?;
-        let skills = top("=")?;
+        let tools = top("t.kind != 'skill' AND NOT (t.kind = 'tool' AND lower(t.name) = 'skill')")?;
+        let skills = top("t.kind = 'skill' AND lower(trim(t.name)) NOT IN ('', 'unknown')")?;
+        let unnamed_skills = self
+            .conn()
+            .query_row(
+                &format!(
+            "SELECT COALESCE(SUM(t.count),0) FROM turn_tools t JOIN usage u ON u.id = t.usage_id
+             WHERE {clause} AND ((t.kind = 'skill' AND lower(trim(t.name)) IN ('', 'unknown'))
+             OR (t.kind = 'tool' AND lower(t.name) = 'skill'))"
+        ),
+                params_from_iter(&values),
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
         snapshot.commit().map_err(|e| e.to_string())?;
         Ok(ProfileStats {
             totals,
@@ -608,6 +621,7 @@ impl Store {
             projects,
             tools,
             skills,
+            unnamed_skills,
         })
     }
 
