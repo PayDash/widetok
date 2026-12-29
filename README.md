@@ -42,7 +42,7 @@ Data lives in `%APPDATA%\Widetok` (Windows), `~/Library/Application Support/Wide
 
 ChatGPT and Codex can share allowance. The provider percentages cannot be converted into a fixed number of tokens from local logs. Use **Settings → Usage** in ChatGPT for the account view. Widetok reads local logs without requesting an account password or API key.
 
-For any supported agent, choose an agent under **Monthly counters**, enter the day of the month when your plan renews, and optionally enter a token limit. The counter uses all recorded tokens for that agent across devices in this database, including cached tokens. A renewal on the 31st falls on the final day of shorter months. The settings stay local. These are estimates and can differ from provider usage when an agent connects to multiple accounts or models.
+**Monthly counters** automatically show each agent with activity this calendar month. These totals reset on the first day of each month in local time. To follow a subscription cycle, select the agent, enter its renewal day and optionally a token limit. Choose **Use calendar month** to remove the override. The counter uses all recorded tokens for that agent across devices in this database, including cached tokens. A renewal on the 31st falls on the final day of shorter months. The settings stay local. These are estimates and can differ from provider usage when an agent connects to multiple accounts or models.
 
 ## Sync
 

@@ -23,7 +23,8 @@ pub struct Plan {
 
 #[derive(Debug, Clone)]
 pub struct Counter {
-    pub plan: Plan,
+    pub agent: String,
+    pub plan: Option<Plan>,
     pub used: u64,
     pub resets: NaiveDate,
 }
@@ -75,10 +76,19 @@ impl Store {
     }
 
     pub fn allowances(&self) -> Result<Allowances, String> {
+        Ok(Allowances {
+            codex: wt_parsers::codex::latest_allowance(),
+            counters: self.monthly_counters(Local::now())?,
+        })
+    }
+
+    fn monthly_counters(&self, now: chrono::DateTime<Local>) -> Result<Vec<Counter>, String> {
         let mut counters = Vec::new();
-        let now = Local::now();
+        let today = now.date_naive();
+        let month = today.with_day(1).unwrap();
         for parser in wt_parsers::all() {
-            let key = format!("allowance:{}", parser.id());
+            let agent = parser.id();
+            let key = format!("allowance:{agent}");
             let raw = self
                 .conn()
                 .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| {
@@ -86,19 +96,43 @@ impl Store {
                 })
                 .optional()
                 .map_err(|e| e.to_string())?;
-            let Some(raw) = raw else { continue };
-            let plan: Plan = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-            let (start, resets) = plan.window(now.date_naive())?;
-            let used = self.conn().query_row(
-                &format!("SELECT COALESCE(SUM({TOKEN_SUM}),0) FROM usage WHERE agent=?1 AND ts_ms>=?2 AND ts_ms<=?3"),
-                params![plan.agent,start_of_day(start)?,now.timestamp_millis()], |r| r.get(0)
-            ).map_err(|e| e.to_string())?;
-            counters.push(Counter { plan, used, resets });
+            let plan: Option<Plan> = raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            let (start, resets) = match &plan {
+                Some(plan) => plan.window(today)?,
+                None => (month, month + Months::new(1)),
+            };
+            let used = self
+                .conn()
+                .query_row(
+                    &format!(
+                        "SELECT COALESCE(SUM({TOKEN_SUM}), 0) FROM usage
+                          WHERE agent=?1 AND ts_ms>=?2 AND ts_ms<=?3
+                          HAVING COUNT(*) > 0 OR ?4"
+                    ),
+                    params![
+                        agent,
+                        start_of_day(start)?,
+                        now.timestamp_millis(),
+                        plan.is_some()
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(used) = used {
+                counters.push(Counter {
+                    agent: agent.into(),
+                    plan,
+                    used,
+                    resets,
+                });
+            }
         }
-        Ok(Allowances {
-            codex: wt_parsers::codex::latest_allowance(),
-            counters,
-        })
+        Ok(counters)
     }
 }
 
@@ -122,6 +156,51 @@ mod tests {
             plan.window(date(2, 28)).unwrap(),
             (date(2, 28), date(3, 31))
         );
+    }
+
+    #[test]
+    fn automatic_counters_follow_calendar_month_and_restore_after_override() {
+        use chrono::TimeZone;
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let now = Local.with_ymd_and_hms(2026, 3, 10, 12, 0, 0).unwrap();
+        let first = start_of_day(now.date_naive().with_day(1).unwrap()).unwrap();
+        let records =
+            [first - 1, first, now.timestamp_millis() + 1].map(|ts_ms| wt_core::UsageRecord {
+                id: ts_ms.to_string(),
+                agent: "pi",
+                session_id: "test".into(),
+                turn_key: ts_ms.to_string(),
+                ts_ms,
+                project_path: None,
+                model_raw: "test".into(),
+                input: 10,
+                output: 5,
+                cache_read: 2,
+                cache_write: 3,
+                reasoning: 0,
+                reported_cost_micros: None,
+                tools: vec![],
+            });
+        store
+            .apply_records("pi", &records, &wt_core::Pricing::bundled())
+            .unwrap();
+        let counters = store.monthly_counters(now).unwrap();
+        assert_eq!(counters.len(), 1);
+        assert_eq!(counters[0].used, 20);
+        assert_eq!(
+            counters[0].resets,
+            NaiveDate::from_ymd_opt(2026, 4, 1).unwrap()
+        );
+        assert!(counters[0].plan.is_none());
+        let plan = Plan {
+            agent: "pi".into(),
+            reset_day: 15,
+            cap: Some(100),
+        };
+        store.save_plan("pi", Some(&plan)).unwrap();
+        assert_eq!(store.monthly_counters(now).unwrap()[0].used, 40);
+        store.save_plan("pi", None).unwrap();
+        assert_eq!(store.monthly_counters(now).unwrap()[0].used, 20);
     }
 
     #[test]

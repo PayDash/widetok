@@ -12,8 +12,8 @@ impl App {
             .allowances
             .counters
             .iter()
-            .find(|c| c.plan.agent == agent)
-            .map(|c| &c.plan);
+            .find(|c| c.agent == agent)
+            .and_then(|c| c.plan.as_ref());
         self.allowance_day = TextEdit::new(plan.map_or(1, |p| p.reset_day).to_string());
         self.allowance_cap = TextEdit::new(
             plan.and_then(|p| p.cap)
@@ -137,11 +137,12 @@ pub(super) fn view(s: &App, p: &Pal) -> El {
         account = account.child(card_header("ChatGPT and Codex", "Use Codex with your ChatGPT account to see its reported limits here. Check Settings → Usage in ChatGPT for current limits.", p));
     }
     let mut counters = card("manual-allowances", p.violet, p)
-        .child(card_header("Monthly counters", "Set a renewal day and an optional token limit for each agent. These estimates use recorded tokens across your devices, including cached tokens.",p));
+        .child(card_header("Monthly counters", "Active agents appear automatically. Calendar totals include cached tokens across devices. Set a renewal day and optional limit to track a different cycle.",p));
     for counter in &s.allowances.counters {
         let remaining = counter
             .plan
-            .cap
+            .as_ref()
+            .and_then(|plan| plan.cap)
             .map(|cap| {
                 format!(
                     " · {} left of {}",
@@ -157,7 +158,7 @@ pub(super) fn view(s: &App, p: &Pal) -> El {
                 .items_center()
                 .flex_wrap()
                 .child(
-                    text(agent_name(&counter.plan.agent))
+                    text(agent_name(&counter.agent))
                         .font(st_name())
                         .color(p.text)
                         .w(105.0),
@@ -174,10 +175,17 @@ pub(super) fn view(s: &App, p: &Pal) -> El {
                     .wrap(),
                 )
                 .child(
-                    text(format!("Renews {}", counter.resets.format("%b %-d")))
-                        .font(st_caption())
-                        .color(p.text_secondary)
-                        .single_line(),
+                    text(if counter.plan.is_some() {
+                        format!("Renews {}", counter.resets.format("%b %-d"))
+                    } else {
+                        format!(
+                            "Calendar month · Resets {}",
+                            counter.resets.format("%b %-d")
+                        )
+                    })
+                    .font(st_caption())
+                    .color(p.text_secondary)
+                    .single_line(),
                 ),
         );
     }
@@ -234,11 +242,11 @@ pub(super) fn view(s: &App, p: &Pal) -> El {
     if s.allowances
         .counters
         .iter()
-        .any(|c| c.plan.agent == s.allowance_agent)
+        .any(|c| c.agent == s.allowance_agent && c.plan.is_some())
     {
         actions = actions.child(sync_ghost_button(
             "allowance-remove",
-            "Remove",
+            "Use calendar month",
             p.negative,
             |s, _| s.save_plan(true),
             p,
