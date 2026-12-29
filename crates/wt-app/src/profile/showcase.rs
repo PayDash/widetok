@@ -160,9 +160,9 @@ fn finish_at(profile: &mut Profile, remove: bool, path: &Path) -> Result<(), Str
 }
 
 fn thumbnail(image: Option<&Image>, p: &Pal) -> El {
-    let tile = el().w_full().h(126.0).radius(12.0).fill(p.bg_soft);
+    let tile = el().w_full().h(180.0).radius(12.0).fill(p.bg_soft);
     if let Some(img) = image {
-        tile.pixels_fit(img.pixels(), SurfaceFit::Fill)
+        tile.pixels_fit(img.pixels(), SurfaceFit::Fit)
     } else {
         tile.center()
             .child(svg_icon(&ic::PROJECTS, 30.0).color(p.text_muted))
@@ -289,46 +289,36 @@ pub(super) fn editor(draft: &Draft, p: &Pal) -> El {
         .child(actions)
 }
 
-fn item(project: &Project, index: usize, p: &Pal) -> El {
-    let mut tile = col()
-        .key(format!("project-{index}"))
-        .grow(1.0)
-        .min_w(0.0)
-        .padding(12.0)
-        .gap(10.0)
-        .radius(14.0)
-        .fill(p.bg.alpha(0.6))
-        .border(1.0, p.border_soft)
-        .child(thumbnail(project.image.as_ref(), p))
-        .child(
-            row()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    text(&project.name)
-                        .font(st_card_title())
-                        .color(p.text)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                )
-                .child(filter_chip(
-                    format!("edit-project-{index}"),
-                    "Edit".into(),
-                    false,
-                    p.primary,
-                    move |s, _| {
-                        s.profile.project = Some(Draft::edit(
-                            Some(index),
-                            &s.profile.identity.projects[index],
-                        ));
-                        s.profile.message.clear();
-                    },
-                    p,
-                )),
-        );
+fn item(project: &Project, index: usize, single: bool, p: &Pal) -> El {
+    let mut details = col().grow(1.0).min_w(0.0).gap(10.0).child(
+        row()
+            .items_center()
+            .gap(8.0)
+            .child(
+                text(&project.name)
+                    .font(st_card_title())
+                    .color(p.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(filter_chip(
+                format!("edit-project-{index}"),
+                "Edit".into(),
+                false,
+                p.primary,
+                move |s, _| {
+                    s.profile.project = Some(Draft::edit(
+                        Some(index),
+                        &s.profile.identity.projects[index],
+                    ));
+                    s.profile.message.clear();
+                },
+                p,
+            )),
+    );
     if !project.bio.is_empty() {
-        tile = tile.child(
+        details = details.child(
             text(&project.bio)
                 .font(st_name())
                 .color(p.text_secondary)
@@ -337,7 +327,7 @@ fn item(project: &Project, index: usize, p: &Pal) -> El {
     }
     if !project.repo.is_empty() {
         let url = project.repo.clone();
-        tile = tile.child(
+        details = details.child(
             text(url.trim_start_matches("https://"))
                 .font(st_caption())
                 .color(p.primary_hi)
@@ -352,7 +342,20 @@ fn item(project: &Project, index: usize, p: &Pal) -> El {
                 }),
         );
     }
-    tile
+    let image = thumbnail(project.image.as_ref(), p);
+    let tile = if single {
+        row().items_center().gap(18.0).child(image.w(320.0))
+    } else {
+        col().gap(10.0).child(image)
+    };
+    tile.key(format!("project-{index}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .padding(12.0)
+        .radius(14.0)
+        .fill(p.bg.alpha(0.6))
+        .border(1.0, p.border_soft)
+        .child(details)
 }
 
 pub(super) fn view(profile: &Profile, stats: &ProfileStats, p: &Pal) -> El {
@@ -396,7 +399,7 @@ pub(super) fn view(profile: &Profile, stats: &ProfileStats, p: &Pal) -> El {
     if !id.projects.is_empty() {
         let mut tiles = row().w_full().gap(14.0).items_stretch();
         for (index, project) in id.projects.iter().enumerate() {
-            tiles = tiles.child(item(project, index, p));
+            tiles = tiles.child(item(project, index, id.projects.len() == 1, p));
         }
         body = body.child(tiles);
     }
