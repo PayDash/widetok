@@ -9,6 +9,7 @@
 mod allowance_ui;
 mod icons;
 mod marks;
+mod profile;
 mod sessions;
 mod sync_ui;
 mod theme;
@@ -63,6 +64,7 @@ const FONT_FAMILIES: (&str, &str) = ("Geist", "Geist Mono");
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
     Overview,
+    Profile,
     Agents,
     Models,
     Projects,
@@ -74,8 +76,9 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 9] = [
+    const ALL: [Tab; 10] = [
         Tab::Overview,
+        Tab::Profile,
         Tab::Agents,
         Tab::Models,
         Tab::Projects,
@@ -89,6 +92,7 @@ impl Tab {
     fn key(self) -> &'static str {
         match self {
             Tab::Overview => "overview",
+            Tab::Profile => "profile",
             Tab::Agents => "agents",
             Tab::Models => "models",
             Tab::Projects => "projects",
@@ -103,6 +107,7 @@ impl Tab {
     fn title(self) -> &'static str {
         match self {
             Tab::Overview => "Overview",
+            Tab::Profile => "Profile",
             Tab::Agents => "Agents",
             Tab::Models => "Models",
             Tab::Projects => "Projects",
@@ -117,6 +122,7 @@ impl Tab {
     fn icon(self) -> &'static Icon {
         match self {
             Tab::Overview => &ic::GRID,
+            Tab::Profile => &ic::PROFILE,
             Tab::Agents => &ic::AGENTS,
             Tab::Models => &ic::MODELS,
             Tab::Projects => &ic::PROJECTS,
@@ -152,6 +158,7 @@ impl Metric {
 }
 
 enum Job {
+    Profile(Option<String>),
     Load {
         query: Query,
     },
@@ -199,6 +206,10 @@ struct SyncUpdate {
 }
 
 enum Msg {
+    Profile(
+        Option<String>,
+        Result<Box<wt_store::report::ProfileStats>, String>,
+    ),
     Loaded(Box<Report>),
     Sessions {
         query: Query,
@@ -237,6 +248,7 @@ struct App {
     session_page: usize,
     session_results: Option<SessionPage>,
     session_detail: Option<String>,
+    profile: profile::Profile,
     allowances: Allowances,
     allowance_agent: String,
     allowance_day: TextEdit,
@@ -278,9 +290,16 @@ impl App {
 
     fn select_tab(&mut self, tab: Tab) {
         self.tab = tab;
+        if tab == Tab::Profile {
+            self.load_profile();
+        }
         if tab == Tab::Sessions {
             self.load_sessions(0);
         }
+    }
+
+    fn load_profile(&mut self) {
+        let _ = self.jobs.send(Job::Profile(self.profile.device.clone()));
     }
 
     fn load_sessions(&mut self, page: usize) {
@@ -475,9 +494,17 @@ impl App {
                 Ok(msg) => {
                     changed = true;
                     match msg {
+                        Msg::Profile(device, result) => {
+                            if device == self.profile.device {
+                                self.profile.stats = Some(result);
+                            }
+                        }
                         Msg::Loaded(rep) => {
                             if rep.matches(&self.query()) {
                                 self.report = Some(*rep);
+                                if self.tab == Tab::Profile {
+                                    self.load_profile();
+                                }
                                 if self.tab == Tab::Sessions {
                                     self.request_sessions();
                                 }
@@ -617,6 +644,7 @@ fn init() -> App {
             .spawn(move || worker(job_rx, msg_tx, slot));
     }
     let theme = read_saved_theme();
+    let marks = Marks::load(noop_waker());
     App {
         tab: Tab::Overview,
         period: 30,
@@ -632,6 +660,7 @@ fn init() -> App {
         session_page: 0,
         session_results: None,
         session_detail: None,
+        profile: profile::Profile::load(&marks),
         allowances: Allowances::default(),
         allowance_agent: "codex".into(),
         allowance_day: TextEdit::new("1"),
@@ -644,7 +673,7 @@ fn init() -> App {
         jobs: job_tx,
         inbox: msg_rx,
         waker_slot,
-        marks: Marks::load(noop_waker()),
+        marks,
         sync: sync::load_config(),
         sync_busy: false,
         sync_last: None,
@@ -1837,7 +1866,7 @@ fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32, narrow: bool) -> E
             sidebar_toggle(s.sidebar_open, p)
         })
         .child(tab);
-    let bar = if narrow {
+    let bar = if narrow || s.tab == Tab::Profile {
         bar
     } else {
         bar.child(
@@ -1858,7 +1887,7 @@ fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32, narrow: bool) -> E
                     .color(p.text_muted)
                     .single_line()
             })
-            .child(if s.tab == Tab::Allowances {
+            .child(if matches!(s.tab, Tab::Profile | Tab::Allowances) {
                 el()
             } else {
                 period_picker(s.period, p)
@@ -3476,6 +3505,7 @@ fn placeholder(
 fn content_el(s: &App, p: &Pal, narrow: bool) -> El {
     let report = s.report_current();
     let body = match report {
+        _ if s.tab == Tab::Profile => profile::view(s, p, narrow),
         _ if s.tab == Tab::Sync => sync_tab(s, p),
         _ if s.tab == Tab::Allowances => allowance_ui::view(s, p),
         Some(r) if s.tab == Tab::Sessions => sessions::view(r, s, p),
@@ -3562,6 +3592,7 @@ fn content_el(s: &App, p: &Pal, narrow: bool) -> El {
             Tab::Tools => tools_tab(r, p),
             Tab::Sessions => sessions::view(r, s, p),
             Tab::Allowances => allowance_ui::view(s, p),
+            Tab::Profile => profile::view(s, p, narrow),
             Tab::Sync => sync_tab(s, p),
         },
     };
@@ -3614,7 +3645,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             PI,
             [(0.0, p.bg_soft.alpha(0.95)), (0.26, p.bg), (1.0, p.bg)],
         )
-        .child(if s.tab == Tab::Allowances {
+        .child(if matches!(s.tab, Tab::Profile | Tab::Allowances) {
             el()
         } else {
             filter_bar_el(s, &p)
@@ -3685,6 +3716,15 @@ fn scene_sessions(s: &mut App) {
     if let Ok(store) = Store::open(&default_db_path()) {
         s.session_results = store.sessions_page(&s.query(), "", 0).ok();
     }
+}
+
+fn scene_profile(s: &mut App) {
+    s.tab = Tab::Profile;
+    s.profile.stats = Some(
+        Store::open(&default_db_path())
+            .and_then(|store| store.profile(None))
+            .map(Box::new),
+    );
 }
 
 fn scene_allowances(s: &mut App) {
@@ -3769,6 +3809,7 @@ fn main() {
             ("projects", scene_projects),
             ("tools", scene_tools),
             ("sessions", scene_sessions),
+            ("profile", scene_profile),
             ("allowances", scene_allowances),
             ("noir-overview", scene_noir_overview),
             ("cost", scene_cost),
@@ -3973,6 +4014,7 @@ mod tests {
             session_page: 0,
             session_results: None,
             session_detail: None,
+            profile: profile::Profile::default(),
             allowances: Allowances::default(),
             allowance_agent: "codex".into(),
             allowance_day: TextEdit::new("1"),
@@ -4099,6 +4141,7 @@ mod tests {
             ("nav-devices", Tab::Devices, "tab-devices"),
             ("nav-tools", Tab::Tools, "chart-tools"),
             ("nav-sessions", Tab::Sessions, "tab-sessions"),
+            ("nav-profile", Tab::Profile, "tab-profile"),
             ("nav-allowances", Tab::Allowances, "tab-allowances"),
             ("nav-sync", Tab::Sync, "tab-sync"),
             ("nav-overview", Tab::Overview, "stat-tokens"),
@@ -4115,6 +4158,57 @@ mod tests {
         rt.frame(0.048);
         rt.click("sessions-all");
         assert_eq!(rt.state.tab, Tab::Sessions);
+    }
+
+    #[test]
+    fn profile_preview_captures_only_the_share_card() {
+        let (mut app, jobs, msgs) = test_app(fixture(30, 7152));
+        app.select_tab(Tab::Profile);
+        assert!(matches!(jobs.try_recv(), Ok(Job::Profile(None))));
+        let stats = wt_store::report::ProfileStats {
+            daily: fixture(365, 9000).daily,
+            ..Default::default()
+        };
+        msgs.send(Msg::Profile(None, Ok(Box::new(stats)))).unwrap();
+        app.drain();
+        let mut rt = Runtime::new(app, view, (900.0, 680.0), env());
+        rt.frame(0.0);
+        rt.click("profile-edit");
+        rt.frame(0.016);
+        for field in [
+            "profile-nickname",
+            "profile-username",
+            "profile-photo",
+            "profile-bio",
+        ] {
+            assert!(rt.presented(field).is_some());
+        }
+        rt.click("profile-cancel");
+        rt.frame(0.032);
+        rt.click("profile-Weekly");
+        rt.frame(0.048);
+        rt.click("profile-Cumulative");
+        rt.frame(0.064);
+        rt.click("profile-preview");
+        rt.frame(0.080);
+        assert!(rt.find("profile-showcase").is_none());
+        assert!(rt.find("profile-all").is_none());
+        let pixels = rt.capture_subtree_pixels("profile-share").unwrap();
+        assert!(pixels.to_png().unwrap().starts_with(b"\x89PNG"));
+        rt.click("share-activity");
+        rt.frame(0.096);
+        let compact = rt.capture_subtree_pixels("profile-share").unwrap();
+        assert!(compact.size().1 < pixels.size().1);
+        rt.click("profile-back");
+        rt.frame(0.112);
+        let id = rt.state.report.as_ref().unwrap().facets.devices[0]
+            .device_id
+            .clone();
+        rt.click(&format!("profile-device-{id}"));
+        assert!(matches!(jobs.try_recv(), Ok(Job::Profile(Some(device))) if device == id));
+        msgs.send(Msg::Profile(None, Ok(Box::default()))).unwrap();
+        rt.state.drain();
+        assert!(rt.state.profile.stats.is_none());
     }
 
     #[test]

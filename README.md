@@ -36,6 +36,16 @@ Data lives in `%APPDATA%\Widetok` (Windows), `~/Library/Application Support/Wide
 - **Live data** – a worker scans changed logs at startup and every 60 seconds while the desktop is open. The title bar shows the last successful scan. Use **Scan now** for an immediate refresh. Set `WIDETOK_NO_AUTOSCAN=1` to disable automatic scans. Each scan checks file size and modification time, including SQLite WAL files. A changed file is parsed again and duplicate usage IDs are ignored.
 - **Sessions** – Overview shows the latest six sessions. Open Sessions for pages of 14, search by project, model, agent, device or session ID, and select a row to see token counts, calls, and costs by model. The search matches any turn and keeps the entire session within the selected date range. The CLI report retains the latest 14 rows and includes the total session count.
 
+## Profile
+
+Open **Profile** for lifetime tokens, the highest daily total, streaks and the longest session span. The span measures the time between the first and last recorded calls in a session. A streak counts consecutive local days with calls and stays current through the day after the last call. Choose **All devices** or a single computer. The profile has its own device selection and uses all history in the local database, including imported usage.
+
+Switch between **Daily**, **Weekly** and **Cumulative** for the last 365 days. Hover over a day for its exact token and call counts. Agents and models rank by tokens. Tools and skills rank by calls.
+
+Use **Edit profile** to set your nickname, username, bio, HTTPS link and photo (PNG or JPEG up to 5 MB). Pin up to three projects in **Showcase**. The app stores these settings in `<data dir>/profile.json` on this computer. Set up each computer separately.
+
+**Preview & share** lets you hide the bio, records or activity before saving a PNG. The preview includes your identity and lifetime token total. Project names, links, device names, costs, subscription details and usage rankings stay outside the export.
+
 ## Subscription allowances
 
 **Allowances** reads the most recent Codex rate-limit event from local rollouts. For ChatGPT Plus, the provider can report a five-hour window and a weekly window. The app shows the remaining percentage, the reported reset time in local time, and when the reading was recorded. After a reset passes, the app waits for a fresh reading. The next Codex activity and scan can supply it.
@@ -65,7 +75,7 @@ cargo run -p wt-app -- --snap target/ui-widetok.png
 cargo run -p wt-app -- --scene noir --snap target/ui-noir.png
 ```
 
-Scenes include `noir`, `noir-overview`, `cost`, `agents`, `models`, `projects`, `devices`, `tools`, `sessions`, `allowances`, `year`, `sync`, `sync-on`, and `sync-telegram`.
+Scenes include `noir`, `noir-overview`, `cost`, `agents`, `models`, `projects`, `devices`, `tools`, `sessions`, `profile`, `allowances`, `year`, `sync`, `sync-on`, and `sync-telegram`.
 
 ## Agents and attribution
 
@@ -89,7 +99,7 @@ Costs are integer micro-USD. Agents that report their own cost keep it (`cost_so
 - `crates/wt-parsers` – one module per agent, each with fixtures.
 - `crates/wt-store` – SQLite schema (WAL), incremental scan checkpoints, repricing, aggregated reports.
 - `crates/wt-cli` – `widetok` binary.
-- `crates/wt-app` – `widetok-app` Rune dashboard. `worker.rs` handles background jobs, `sessions.rs` handles search and pagination, `allowance_ui.rs` shows subscriptions, `sync_ui.rs` handles pairing, and `theme.rs` holds the palettes.
+- `crates/wt-app` – `widetok-app` Rune dashboard. `worker.rs` handles background jobs, `sessions.rs` handles search and pagination, `profile.rs` handles local profiles and PNG previews, `allowance_ui.rs` shows subscriptions, `sync_ui.rs` handles pairing, and `theme.rs` holds the palettes.
 
 Check: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 

@@ -124,6 +124,12 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
             Err(RecvTimeoutError::Disconnected) => break,
         };
         match job {
+            Job::Profile(device) => {
+                let result = ensure_store(&mut store, &db)
+                    .and_then(|store| store.profile(device.clone()))
+                    .map(Box::new);
+                deliver(&out, &slot, Msg::Profile(device, result));
+            }
             Job::Sessions {
                 query,
                 search,

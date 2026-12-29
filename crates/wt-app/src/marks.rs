@@ -53,6 +53,12 @@ impl Marks {
         }
     }
 
+    pub fn avatar(&self, bytes: Arc<[u8]>) -> Result<Image, String> {
+        let image = self._cache.load(bytes);
+        image.wait().map_err(|e| e.to_string())?;
+        Ok(image)
+    }
+
     pub fn logo(&self) -> Option<&Image> {
         self.logo.as_ref()
     }

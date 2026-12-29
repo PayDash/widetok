@@ -280,6 +280,57 @@ fn breakdown(
         .collect())
 }
 
+#[derive(Default)]
+pub struct ProfileStats {
+    pub totals: Totals,
+    pub peak: u64,
+    pub longest: u32,
+    pub current: u32,
+    pub span_ms: u64,
+    pub daily: Vec<DayPoint>,
+    pub agents: Vec<Row>,
+    pub models: Vec<Row>,
+    pub projects: Vec<Row>,
+    pub tools: Vec<(String, u64)>,
+    pub skills: Vec<(String, u64)>,
+}
+
+fn calendar_days(first: NaiveDate, days: u32, rows: Vec<DayPoint>) -> Vec<DayPoint> {
+    let mut active = rows
+        .into_iter()
+        .map(|d| (d.day.clone(), d))
+        .collect::<std::collections::HashMap<_, _>>();
+    (0..days)
+        .map(|offset| {
+            let day = (first + Days::new(u64::from(offset))).to_string();
+            active.remove(&day).unwrap_or_else(|| DayPoint {
+                day,
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+fn streaks(active: &[DayPoint], today: NaiveDate) -> Result<(u32, u32), String> {
+    let mut longest = 0;
+    let mut current = 0;
+    let mut last = None;
+    for point in active {
+        let day = point.day.parse::<NaiveDate>().map_err(|e| e.to_string())?;
+        current = if last == day.pred_opt() {
+            current + 1
+        } else {
+            1
+        };
+        longest = longest.max(current);
+        last = Some(day);
+    }
+    if last != Some(today) && last != today.pred_opt() {
+        current = 0;
+    }
+    Ok((longest, current))
+}
+
 impl Store {
     /// Report for the trailing `days` days (including today) plus the previous
     /// equal-length window for deltas.
@@ -309,34 +360,7 @@ impl Store {
         let t = totals(self, &filter, from_ms, now + 1)?;
         let prev = totals(self, &filter, prev_from, from_ms)?;
 
-        let agents = breakdown(
-            self,
-            &format!("SELECT agent, SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*)"),
-            &filter,
-            from_ms,
-            now + 1,
-            t.tokens,
-        )?;
-        let models = breakdown(
-            self,
-            &format!("SELECT model, SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*)"),
-            &filter,
-            from_ms,
-            now + 1,
-            t.tokens,
-        )?;
-        let projects = breakdown(
-            self,
-            &format!(
-                "SELECT COALESCE((SELECT label FROM projects p WHERE p.project_id = usage.project_id), 'no project'),
-                        SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*)"
-            ),
-            &filter,
-            from_ms,
-            now + 1,
-            t.tokens,
-        )?;
-
+        let [agents, models, projects] = self.rankings(&filter, from_ms, now + 1, t.tokens)?;
         let devices = self.devices_breakdown(&filter, from_ms, now + 1, t.tokens)?;
         let tools = self.top_tools(&filter, from_ms, now + 1, 12)?;
         let daily = self.daily(first, days, &filter, from_ms, now + 1)?;
@@ -473,32 +497,118 @@ impl Store {
         from_ms: i64,
         to_ms: i64,
     ) -> Result<Vec<DayPoint>, String> {
-        let mut by_day: std::collections::HashMap<String, (u64, i64, u64)> =
-            std::collections::HashMap::new();
+        let rows = self.active_days(filter, from_ms, to_ms)?;
+        Ok(calendar_days(first, days, rows))
+    }
+
+    fn active_days(
+        &self,
+        filter: &Filter,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<Vec<DayPoint>, String> {
         let mut values = Vec::new();
         let where_sql = scope("", filter, from_ms, to_ms, &mut values);
         let sql = format!(
             "SELECT {LOCAL_DAY}, SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*) FROM usage
-             WHERE {where_sql} GROUP BY 1"
+             WHERE {where_sql} GROUP BY 1 ORDER BY 1"
         );
-        let rows = query_rows(self, &sql, &values, |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?;
-        for (day, tokens, cost_micros, calls) in rows {
-            by_day.insert(day, (tokens, cost_micros, calls));
-        }
-        Ok((0..days)
-            .map(|offset| {
-                let day = (first + Days::new(u64::from(offset))).to_string();
-                let (tokens, cost_micros, calls) = by_day.get(&day).copied().unwrap_or_default();
-                DayPoint {
-                    day,
-                    tokens,
-                    cost_micros,
-                    calls,
-                }
+        query_rows(self, &sql, &values, |r| {
+            Ok(DayPoint {
+                day: r.get(0)?,
+                tokens: r.get(1)?,
+                cost_micros: r.get(2)?,
+                calls: r.get(3)?,
             })
-            .collect())
+        })
+    }
+
+    fn rankings(
+        &self,
+        filter: &Filter,
+        from_ms: i64,
+        to_ms: i64,
+        tokens: u64,
+    ) -> Result<[Vec<Row>; 3], String> {
+        let rank = |field: &str| {
+            breakdown(
+                self,
+                &format!("SELECT {field}, SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*)"),
+                filter,
+                from_ms,
+                to_ms,
+                tokens,
+            )
+        };
+        Ok([
+            rank("agent")?,
+            rank("model")?,
+            rank(
+                "COALESCE((SELECT label FROM projects p WHERE p.project_id = usage.project_id), 'no project')",
+            )?,
+        ])
+    }
+
+    pub fn profile(&self, device: Option<String>) -> Result<ProfileStats, String> {
+        let now = Local::now();
+        let today = now.date_naive();
+        let end = now.timestamp_millis() + 1;
+        let filter = Filter {
+            device,
+            agent: None,
+        };
+        let snapshot = self
+            .conn()
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        let totals = totals(self, &filter, i64::MIN, end)?;
+        let [agents, models, projects] = self.rankings(&filter, i64::MIN, end, totals.tokens)?;
+        let active = self.active_days(&filter, i64::MIN, end)?;
+        let (longest, current) = streaks(&active, today)?;
+        let peak = active.iter().map(|d| d.tokens).max().unwrap_or_default();
+        let daily = calendar_days(today - Days::new(364), 365, active);
+        let mut values = Vec::new();
+        let clause = scope("u", &filter, i64::MIN, end, &mut values);
+        let span = self
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT COALESCE(MAX(span), 0) FROM (
+             SELECT MAX(ts_ms) - MIN(ts_ms) AS span FROM usage u WHERE {clause}
+             GROUP BY device_id, agent, session_id)"
+                ),
+                params_from_iter(&values),
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let top = |kind: &str| {
+            query_rows(
+                self,
+                &format!(
+            "SELECT t.name, SUM(t.count) FROM turn_tools t JOIN usage u ON u.id = t.usage_id
+             WHERE {clause} AND t.kind {kind} 'skill'
+             GROUP BY t.name ORDER BY 2 DESC, 1 LIMIT 5"
+        ),
+                &values,
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        };
+        let tools = top("!=")?;
+        let skills = top("=")?;
+        snapshot.commit().map_err(|e| e.to_string())?;
+        Ok(ProfileStats {
+            totals,
+            peak,
+            longest,
+            current,
+            span_ms: span,
+            daily,
+            agents,
+            models,
+            projects,
+            tools,
+            skills,
+        })
     }
 
     pub fn sessions_page(
@@ -708,6 +818,46 @@ mod tests {
         let report = store.report(1).unwrap();
         assert_eq!(report.totals.unpriced_calls, 0);
         assert_eq!(report.totals.cost_micros, 5_000);
+    }
+
+    #[test]
+    fn profile_covers_lifetime_but_limits_the_chart_and_scopes_devices() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let today = Local::now().date_naive();
+        let at = |days| start_of_day(today - Days::new(days)).unwrap();
+        let mut records = [
+            rec("a", "codex", "demo", "model", at(400)),
+            rec("b", "codex", "demo", "model", at(399)),
+            rec("c", "codex", "demo", "model", at(398)),
+            rec("d", "codex", "demo", "model", at(1)),
+            rec("e", "codex", "demo", "model", at(1) + 60000),
+        ];
+        records[4].session_id = records[3].session_id.clone();
+        store
+            .apply_records("codex", &records, &Pricing::bundled())
+            .unwrap();
+        store
+            .conn()
+            .execute("UPDATE usage SET device_id = 'other' WHERE id = 'a'", [])
+            .unwrap();
+        let stats = store.profile(None).unwrap();
+        assert_eq!(stats.totals.tokens, 5500);
+        assert_eq!(stats.daily.len(), 365);
+        assert_eq!(stats.daily.iter().map(|d| d.calls).sum::<u64>(), 2);
+        assert_eq!(
+            (stats.longest, stats.current, stats.peak, stats.span_ms),
+            (3, 1, 2200, 60000)
+        );
+        let scoped = store.profile(Some("other".into())).unwrap();
+        assert_eq!(
+            (
+                scoped.totals.calls,
+                scoped.longest,
+                scoped.current,
+                scoped.span_ms
+            ),
+            (1, 1, 0, 0)
+        );
     }
 
     #[test]

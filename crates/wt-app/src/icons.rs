@@ -2,6 +2,12 @@
 
 use rune::Icon;
 
+pub static PROFILE: Icon = Icon {
+    name: "wt-profile",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0" stroke-linecap="round"/></g>"#,
+};
+
 pub static GRID: Icon = Icon {
     name: "wt-grid",
     view: 24.0,
