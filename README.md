@@ -58,15 +58,25 @@ ChatGPT and Codex can share allowance. The provider percentages cannot be conver
 
 ## Sync
 
-The Sync tab supports direct LAN or Tailscale hosting, a shared cloud folder, and a dedicated private Telegram channel. The desktop app checks for updates every 15 seconds while idle. Keep the host app open for direct sync.
+Widetok keeps local usage in SQLite. Sync exchanges encrypted usage, profile and Showcase updates through Telegram or a direct connection over LAN or Tailscale. Keep the host app open for direct sync. Telegram lets each computer catch up independently.
 
-For Telegram, open **Sync → Use Telegram instead**. Send `/newbot` to @BotFather and paste the token it returns. Create a private channel, add the bot as an administrator with permission to post and edit messages, and post an unpinned test message. Copy the message link and paste it into Widetok. The app accepts private `t.me/c/…` links, negative channel IDs, and public @usernames. Keep the app open during the first upload. Sync shows an estimate and automatically retries after Telegram's requested wait.
+### Telegram setup
 
-The Telegram index is a pinned document shared by both computers. Each computer retains local upload receipts and checks the published index. If concurrent edits hide an upload, a later sync restores its entry without sending the same file again. Both computers should run the updated build. Keep the app open so it can retry after interruptions.
+**Already connected on one computer?** Skip to step 4. Create the bot and channel only once.
 
-Use `widetok sync host`, `widetok sync init --folder PATH` or `widetok sync telegram --token TOKEN --chat CHANNEL` to create a vault. Join using `widetok sync join --code CODE` and add `--folder PATH` for a shared folder. Pairing codes contain the vault key and, for Telegram, the bot token. Use a channel with no pinned messages and grant the bot permission to post and pin.
+1. **Get a bot token.** Open **Sync → Use Telegram instead** on the first computer. Click **Open @BotFather** or visit [BotFather](https://t.me/BotFather). Send `/newbot`, choose a display name, then choose a unique username ending in `bot`. Paste the full token from the reply into **Bot token**, including the colon. For an existing bot, open `/mybots` and choose its **API Token**.
+2. **Make a private channel.** In Telegram, choose **New Channel**, name it and select **Private**. Open the channel name, then **Edit** or **Manage Channel → Administrators → Add Admin**. Search for the bot by its @username. Enable **Post Messages** and **Edit Messages**, then save. Start with no pinned messages.
+3. **Copy a message link.** Post a short message inside the channel. Right-click the post on desktop or press and hold it on mobile, then select **Copy Message Link**. Paste the entire link into Widetok. For example, `https://t.me/c/1234567890/2` resolves to `-1001234567890`. A negative channel ID also works. Invite links beginning with `t.me/+` are for joining a channel. Choose **Connect Telegram**. Widetok checks the bot and permissions, then posts and pins its file index.
+4. **Pair another computer.** On the connected computer, select **Sync → Show pairing code → Copy**. On the other computer, choose **Sync → Use Telegram instead**, paste the code at the top and select **Join with code**. Keep the token and pairing code private. The code contains the bot token and vault key.
+5. **Check the transfer.** Keep Widetok open during the first upload. The estimate and retry countdown appear in Sync. The app automatically retries after Telegram's requested wait and checks for changes every 15 seconds while idle. Compare the vault IDs in Sync and check **Devices** for both computers.
 
-`widetok sync status` lists devices. `widetok sync run` exchanges records. Leaving a vault removes imported records from this device and keeps local usage and encrypted shards.
+**Troubleshooting.** A missing channel usually means the bot is absent from the Administrators list or the link points to the wrong place. If Widetok reports a pin, use the original computer's pairing code or start with a fresh channel. Keep the Widetok index pinned and other messages unpinned. If updates appear missing, choose **Scan now** on the source computer and **Sync now** on the other one. Check the selected period and device filter. Widetok keeps local upload receipts and restores missing index entries after concurrent edits.
+
+See [Telegram's bot tutorial](https://core.telegram.org/bots/tutorial), [channel message links](https://core.telegram.org/api/links#message-links) and [administrator permissions](https://core.telegram.org/bots/api#chatmemberadministrator).
+
+### CLI
+
+Use `widetok sync host` or `widetok sync telegram --token TOKEN --chat CHANNEL` to create a vault. Join using `widetok sync join --code CODE`. Use `widetok sync status` to list devices and `widetok sync run` to exchange updates. Leaving removes imported usage from the device and keeps local usage, the profile and encrypted frames.
 
 ## Snapshots
 

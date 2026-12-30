@@ -1,8 +1,5 @@
-//! End-to-end encrypted multi-device sync. Frames live in a shared cloud folder
-//! (Google Drive, OneDrive, iCloud Drive, Dropbox, Syncthing...), in a vault
-//! hosted directly by one device over the LAN / Tailscale, or in a private
-//! Telegram channel through a user-owned bot (a pinned manifest document lists
-//! the encrypted frames stored as documents).
+//! End-to-end encrypted sync over LAN, Tailscale or a private Telegram channel.
+//! The Telegram bot stores encrypted documents and maintains a pinned index.
 //!
 //! Every device keeps a random 256-bit vault key that never enters the vault
 //! folder; the folder only holds `vault.json` (public vault id) and immutable
@@ -30,7 +27,6 @@ use std::time::Duration;
 const VAULT_FILE: &str = "vault.json";
 const SYNC_FILE: &str = "sync.json";
 const MAGIC: &[u8; 4] = b"WTK1";
-const CODE_PREFIX: &[u8; 4] = b"WTV1";
 const DIRECT_CODE_PREFIX: &[u8; 4] = b"WTV2";
 const TELEGRAM_CODE_PREFIX: &[u8; 4] = b"WTV3";
 const TELEGRAM_API: &str = "https://api.telegram.org";
@@ -53,12 +49,9 @@ const MAX_FILES_PER_DEVICE: usize = 20_000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(900);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SyncRole {
-    /// Shared cloud folder: both sides read and write the same folder.
-    #[default]
-    Folder,
     /// Direct sync: this device serves its vault folder over HTTP.
     Host,
     /// Direct sync: this device pushes to and pulls from the host.
@@ -69,17 +62,16 @@ pub enum SyncRole {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncConfig {
-    /// Vault folder. For direct sync this is a private directory in the app data dir.
+    /// Local directory for encrypted frames.
     pub folder: PathBuf,
     pub vault_id: String,
     /// Base64url (no padding) of the 32-byte vault key.
     pub key: String,
-    #[serde(default)]
     pub role: SyncRole,
-    /// TCP port the host listens on. Zero for clients and folder mode.
+    /// TCP port the host listens on. Zero for clients and Telegram.
     #[serde(default)]
     pub port: u16,
-    /// Host URLs a client tries in order (`http://ip:port`). Empty for hosts/folders.
+    /// Host URLs a client tries in order (`http://ip:port`). Empty for Telegram.
     #[serde(default)]
     pub hub_urls: Vec<String>,
     /// Telegram bot token from @BotFather. Only set for Telegram sync.
@@ -324,7 +316,6 @@ fn take_len_str<'a>(raw: &'a [u8], at: &mut usize, max: usize) -> Result<&'a str
     Ok(s)
 }
 
-/// Folder mode: base64url("WTV1" || vault_id[16] || key[32]).
 /// Direct mode: base64url("WTV2" || vault_id[16] || key[32] || u16 n || n*(u16 len || url)).
 /// Telegram mode: base64url("WTV3" || vault_id[16] || key[32] || u16 len || chat || u16 len || token).
 pub fn connect_code(cfg: &SyncConfig) -> Result<String, String> {
@@ -351,9 +342,10 @@ pub fn connect_code(cfg: &SyncConfig) -> Result<String, String> {
         push_len_str(&mut raw, cfg.telegram_chat.trim(), 200)?;
         push_len_str(&mut raw, cfg.telegram_token.trim(), 200)?;
     } else {
-        raw.extend_from_slice(CODE_PREFIX);
-        raw.extend_from_slice(&vid);
-        raw.extend_from_slice(&key);
+        return Err(
+            "Only a direct host or a configured Telegram connection can create a pairing code."
+                .into(),
+        );
     }
     Ok(URL_SAFE_NO_PAD.encode(raw))
 }
@@ -369,7 +361,6 @@ fn parse_connect_code(code: &str) -> Result<ParsedCode, String> {
     let kind = match &raw[..4] {
         p if p == DIRECT_CODE_PREFIX => SyncRole::Client,
         p if p == TELEGRAM_CODE_PREFIX => SyncRole::Telegram,
-        p if p == CODE_PREFIX => SyncRole::Folder,
         _ => return Err("That pairing code is not valid.".to_string()),
     };
     let vault_id = hex_encode_fixed::<16>(&raw[4..20]);
@@ -406,11 +397,7 @@ fn parse_connect_code(code: &str) -> Result<ParsedCode, String> {
             }
             telegram = Some(TelegramCreds { token, chat });
         }
-        _ => {
-            if raw.len() != 52 {
-                return Err("That pairing code is not valid.".to_string());
-            }
-        }
+        _ => return Err("That pairing code is not valid.".into()),
     }
     Ok(ParsedCode {
         vault_id,
@@ -441,60 +428,11 @@ fn fresh_vault_keys() -> Result<(String, String), String> {
     Ok((vault_id, key))
 }
 
-/// Creates a new vault in a shared cloud folder and returns its local config
-/// plus the pairing code for other devices. Fails if the folder already holds a vault.
-pub fn create_vault(folder: &Path) -> Result<(SyncConfig, String), String> {
-    let folder = expand_home(folder);
-    if folder.join(VAULT_FILE).exists() {
-        return Err(
-            "That folder already holds a Widetok vault. Join it with its pairing code instead."
-                .to_string(),
-        );
-    }
-    let (vault_id, key) = fresh_vault_keys()?;
-    write_vault_meta(&folder, &vault_id)?;
-    let cfg = SyncConfig {
-        folder,
-        vault_id,
-        key,
-        role: SyncRole::Folder,
-        port: 0,
-        hub_urls: Vec::new(),
-        telegram_token: String::new(),
-        telegram_chat: String::new(),
-    };
-    let code = connect_code(&cfg)?;
-    Ok((cfg, code))
-}
-
-/// Joins an existing cloud-folder vault using a pairing code from another device.
-pub fn join_vault(folder: &Path, code: &str) -> Result<SyncConfig, String> {
-    let folder = expand_home(folder);
-    let parsed = parse_connect_code(code)?;
-    if !parsed.hub_urls.is_empty() || parsed.telegram.is_some() {
-        return Err(
-            "That pairing code is for direct sync, not a cloud folder. Use the matching Join option."
-                .to_string(),
-        );
-    }
-    verify_vault_meta(&folder, &parsed.vault_id)?;
-    Ok(SyncConfig {
-        folder,
-        vault_id: parsed.vault_id,
-        key: parsed.key,
-        role: SyncRole::Folder,
-        port: 0,
-        hub_urls: Vec::new(),
-        telegram_token: String::new(),
-        telegram_chat: String::new(),
-    })
-}
-
 fn local_vault_dir(root: &Path, vault_id: &str) -> PathBuf {
     root.join(vault_id)
 }
 
-/// Private local directory for direct-sync vaults (never inside a cloud drive).
+/// Private local directory for direct-sync vaults.
 pub fn direct_vault_dir(vault_id: &str) -> PathBuf {
     local_vault_dir(&crate::data_dir().join("vaults"), vault_id)
 }
@@ -604,7 +542,7 @@ fn join_direct_vault_in(root: &Path, code: &str) -> Result<SyncConfig, String> {
     })
 }
 
-fn telegram_channel_id(chat: &str) -> Result<String, String> {
+pub fn telegram_channel_id(chat: &str) -> Result<String, String> {
     let chat = chat.trim();
     let path = chat.strip_prefix("https://").unwrap_or(chat);
     if let Some(link) = path.strip_prefix("t.me/c/") {
@@ -700,46 +638,20 @@ fn join_telegram_vault_in(root: &Path, code: &str) -> Result<SyncConfig, String>
     })
 }
 
-/// Joins any direct or Telegram vault from its pairing code. Cloud-folder codes
-/// still need the shared folder path and `join_vault`.
+/// Joins a direct or Telegram vault using its pairing code.
 pub fn join_from_code(code: &str) -> Result<SyncConfig, String> {
-    let parsed = parse_connect_code(code)?;
-    if parsed.telegram.is_some() {
+    if parse_connect_code(code)?.telegram.is_some() {
         join_telegram_vault(code)
-    } else if !parsed.hub_urls.is_empty() {
-        join_direct_vault(code)
     } else {
-        Err(
-            "That is a cloud-folder pairing code. Pass the shared folder path to join it."
-                .to_string(),
-        )
+        join_direct_vault(code)
     }
-}
-
-fn expand_home(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    let trimmed = raw.trim().trim_matches('"');
-    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from);
-        if let Some(home) = home {
-            let rest = trimmed[1..].trim_start_matches(['/', '\\']);
-            return if rest.is_empty() {
-                home
-            } else {
-                home.join(rest)
-            };
-        }
-    }
-    PathBuf::from(trimmed)
 }
 
 fn verify_vault_meta(folder: &Path, vault_id: &str) -> Result<(), String> {
     let path = folder.join(VAULT_FILE);
     let raw = std::fs::read_to_string(&path).map_err(|_| {
         format!(
-            "No Widetok vault found in {}. Check the cloud drive has synced that folder.",
+            "No Widetok vault found in {}. Check the local vault directory.",
             folder.display()
         )
     })?;
@@ -866,10 +778,6 @@ pub fn sync_store_with_progress(
         store.hub = None;
     }
     match cfg.role {
-        SyncRole::Folder => {
-            export_pending(store, cfg, &mut out)?;
-            import_available(store, cfg, &mut out)?;
-        }
         SyncRole::Host => {
             store.ensure_hub(cfg)?;
             export_pending(store, cfg, &mut out)?;
@@ -1431,7 +1339,7 @@ fn tg_error(code: i64, desc: &str, token: &str) -> String {
         || low.contains("not enough rights")
         || low.contains("have no rights")
     {
-        "The bot can't post or pin in that channel. Add it as an admin with post and pin permissions."
+        "The bot can't post or pin in that channel. Grant Post Messages and Edit Messages under Channel → Administrators."
             .to_string()
     } else {
         format!("Telegram: {desc}")
@@ -1487,9 +1395,36 @@ fn tg_call(
 }
 
 fn tg_validate(agent: &ureq::Agent, token: &str, chat: &str) -> Result<(), String> {
-    tg_call(agent, token, "getMe", &[])?;
+    let bot = tg_call(agent, token, "getMe", &[])?;
+    let id = bot
+        .pointer("/result/id")
+        .and_then(|value| value.as_i64())
+        .ok_or("Telegram did not return a bot ID. Check the token.")?;
     let channel = tg_call(agent, token, "getChat", &[("chat_id", chat.to_string())])?;
-    require_empty_pin(&channel)
+    if channel.pointer("/result/type").and_then(|v| v.as_str()) != Some("channel") {
+        return Err("Choose a private channel. Copy a link to a post inside it.".into());
+    }
+    require_empty_pin(&channel)?;
+    let member = tg_call(
+        agent,
+        token,
+        "getChatMember",
+        &[("chat_id", chat.to_string()), ("user_id", id.to_string())],
+    )?;
+    check_bot_permissions(&member["result"])
+}
+
+fn check_bot_permissions(member: &serde_json::Value) -> Result<(), String> {
+    if member["status"] != "administrator" {
+        return Err(
+            "Add your bot under Channel → Administrators → Add Admin. Search for its @username."
+                .into(),
+        );
+    }
+    if member["can_post_messages"] != true || member["can_edit_messages"] != true {
+        return Err("In Channel → Administrators, select your bot and enable Post Messages and Edit Messages. Save, then try again.".into());
+    }
+    Ok(())
 }
 
 fn require_empty_pin(channel: &serde_json::Value) -> Result<(), String> {
@@ -2484,19 +2419,17 @@ mod tests {
     }
 
     #[test]
-    fn pairing_code_roundtrip_and_rejects_garbage() {
-        let (cfg, code) = create_vault(&temp_dir("vault").join("WidetokVault")).unwrap();
-        assert!(code.len() >= 64);
-        let parsed = parse_connect_code(&code).unwrap();
-        assert_eq!(parsed.vault_id, cfg.vault_id);
-        assert_eq!(parsed.key, cfg.key);
-        assert!(parsed.hub_urls.is_empty());
-        let joined = join_vault(&cfg.folder, &code).unwrap();
-        assert_eq!(joined.vault_id, cfg.vault_id);
-        assert_eq!(joined.role, SyncRole::Folder);
+    fn rejects_unsupported_pairing_codes_and_missing_bot_permissions() {
+        let mut old = [0u8; 52];
+        old[..4].copy_from_slice(b"WTV1");
+        assert!(parse_connect_code(&URL_SAFE_NO_PAD.encode(old)).is_err());
         assert!(parse_connect_code("not-a-code").is_err());
-        // A second vault in the same folder is refused.
-        assert!(create_vault(&cfg.folder).is_err());
+        let mut admin = serde_json::json!({"status":"administrator","can_post_messages":true,"can_edit_messages":false});
+        assert!(check_bot_permissions(&admin).is_err());
+        admin["can_edit_messages"] = true.into();
+        assert!(check_bot_permissions(&admin).is_ok());
+        admin["status"] = "member".into();
+        assert!(check_bot_permissions(&admin).is_err());
     }
 
     #[test]
@@ -2597,13 +2530,9 @@ mod tests {
         assert_eq!(joined.telegram_chat, cfg.telegram_chat);
         // Other join paths refuse a Telegram code.
         assert!(join_direct_vault_in(&root.join("x"), &code).is_err());
-        assert!(join_vault(&root.join("y"), &code).is_err());
-        // A direct or folder code is refused by the Telegram join.
-        let (direct, direct_code) = create_direct_vault_in(&root.join("d")).unwrap();
+        // A direct code is refused by the Telegram join.
+        let (_, direct_code) = create_direct_vault_in(&root.join("d")).unwrap();
         assert!(join_telegram_vault_in(&root.join("z"), &direct_code).is_err());
-        let (folder, folder_code) = create_vault(&root.join("f")).unwrap();
-        assert!(join_telegram_vault_in(&root.join("w"), &folder_code).is_err());
-        assert_ne!(direct.vault_id, folder.vault_id);
         // Empty or malformed code parts are rejected.
         assert!(join_telegram_vault_in(&root.join("q"), "WTV3bad").is_err());
         assert!(normalize_telegram("no-colon", "-100").is_err());
@@ -2614,7 +2543,9 @@ mod tests {
     #[test]
     fn profile_sync_merges_fields_and_replays_images_without_usage_changes() {
         let root = temp_dir("profile");
-        let (vault, _) = create_vault(&root.join("vault")).unwrap();
+        let (vault, code) = create_direct_vault_in(&root.join("host-vaults")).unwrap();
+        let mut client = join_direct_vault_in(&root.join("client-vaults"), &code).unwrap();
+        client.hub_urls = vec![format!("http://127.0.0.1:{}", vault.port)];
         let mut a = Store::open(&root.join("a/widetok.db")).unwrap();
         let mut b = Store::open(&root.join("b/widetok.db")).unwrap();
         let path_a = root.join("a/profile.json");
@@ -2625,9 +2556,9 @@ mod tests {
         profile::save_fields(&path_a, &a_profile, &["nickname", "avatar", "projects"]).unwrap();
         profile::save_fields(&path_b, &b_profile, &["bio"]).unwrap();
         sync_store(&mut a, &vault).unwrap();
-        assert!(sync_store(&mut b, &vault).unwrap().profile_changed);
+        assert!(sync_store(&mut b, &client).unwrap().profile_changed);
         assert!(sync_store(&mut a, &vault).unwrap().profile_changed);
-        sync_store(&mut b, &vault).unwrap();
+        sync_store(&mut b, &client).unwrap();
         sync_store(&mut a, &vault).unwrap();
         let read = |path: &Path| {
             serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
@@ -2637,11 +2568,11 @@ mod tests {
         assert_eq!(read(&path_b)["projects"][0]["photo"], photo);
         assert_eq!(read(&path_a)["bio"], "From PC");
         assert_eq!(sync_store(&mut a, &vault).unwrap().exported_frames, 0);
-        assert_eq!(sync_store(&mut b, &vault).unwrap().exported_frames, 0);
+        assert_eq!(sync_store(&mut b, &client).unwrap().exported_frames, 0);
         profile::save_fields(&path_a, &serde_json::json!({"avatar":""}), &["avatar"]).unwrap();
         profile::save_fields(&path_b, &serde_json::json!({"projects":[]}), &["projects"]).unwrap();
         sync_store(&mut a, &vault).unwrap();
-        sync_store(&mut b, &vault).unwrap();
+        sync_store(&mut b, &client).unwrap();
         sync_store(&mut a, &vault).unwrap();
         assert_eq!(read(&path_a), read(&path_b));
         assert_eq!(read(&path_b)["avatar"], "");
@@ -2669,9 +2600,6 @@ mod tests {
         assert!(!host.hub_urls.is_empty());
         let parsed = parse_connect_code(&code).unwrap();
         assert_eq!(parsed.hub_urls, host.hub_urls);
-        // Folder-only join must refuse a direct code, and vice versa.
-        let _ = parsed;
-        assert!(join_vault(&root.join("nope"), &code).is_err());
 
         let client_join = join_direct_vault_in(&root.join("client-vaults"), &code).unwrap();
         assert_eq!(client_join.role, SyncRole::Client);
@@ -2753,9 +2681,10 @@ mod tests {
     #[test]
     fn two_devices_exchange_encrypted_usage_both_ways() {
         let root = temp_dir("exchange");
-        let folder = root.join("Drive").join("WidetokVault");
-        let (cfg_a, code) = create_vault(&folder).unwrap();
-        let cfg_b = join_vault(&folder, &code).unwrap();
+        let (cfg_a, code) = create_direct_vault_in(&root.join("host-vaults")).unwrap();
+        let mut cfg_b = join_direct_vault_in(&root.join("client-vaults"), &code).unwrap();
+        cfg_b.hub_urls = vec![format!("http://127.0.0.1:{}", cfg_a.port)];
+        let folder = &cfg_a.folder;
 
         let mut a = Store::open(&root.join("a.db")).unwrap();
         let mut b = Store::open(&root.join("b.db")).unwrap();
@@ -2769,7 +2698,7 @@ mod tests {
         assert_eq!(out_a.exported_records, 1);
         assert!(out_a.errors.is_empty());
 
-        // The shared folder must not contain plaintext model/project names.
+        // The local vault must not contain plaintext model/project names.
         let frame_path = std::fs::read_dir(folder.join("shards").join(a.device_id()))
             .unwrap()
             .flatten()
@@ -2857,8 +2786,8 @@ mod tests {
     #[test]
     fn wrong_key_and_tampered_frames_are_rejected() {
         let root = temp_dir("tamper");
-        let folder = root.join("vault");
-        let (cfg_a, _) = create_vault(&folder).unwrap();
+        let (cfg_a, _) = create_direct_vault_in(&root.join("vault")).unwrap();
+        let folder = cfg_a.folder.clone();
         let mut a = Store::open(&root.join("a.db")).unwrap();
         let pricing = Pricing::bundled();
         a.apply_records("codex", &[rec("a1", now_ms(), 100)], &pricing)
@@ -2866,19 +2795,14 @@ mod tests {
         sync_store(&mut a, &cfg_a).unwrap();
 
         // A second device joining the same vault then trying a different key.
-        let (cfg_other, _) = create_vault(&root.join("other-vault")).unwrap();
+        let (cfg_other, _) = create_direct_vault_in(&root.join("other-vault")).unwrap();
         let mut thief = Store::open(&root.join("thief.db")).unwrap();
         let bad = SyncConfig {
-            folder: folder.clone(),
-            vault_id: cfg_a.vault_id.clone(),
-            key: cfg_other.key.clone(),
-            role: SyncRole::Folder,
-            port: 0,
-            hub_urls: Vec::new(),
-            telegram_token: String::new(),
-            telegram_chat: String::new(),
+            key: cfg_other.key,
+            ..cfg_a.clone()
         };
-        let out = sync_store(&mut thief, &bad).unwrap();
+        let mut out = SyncOutcome::default();
+        import_available(&mut thief, &bad, &mut out).unwrap();
         assert_eq!(out.imported_records, 0);
         assert!(!out.errors.is_empty());
 
@@ -2897,10 +2821,12 @@ mod tests {
             std::fs::write(&path, blob).unwrap();
         }
         let mut peer = Store::open(&root.join("peer.db")).unwrap();
-        let out = sync_store(&mut peer, &cfg_a).unwrap();
+        let mut out = SyncOutcome::default();
+        import_available(&mut peer, &cfg_a, &mut out).unwrap();
         assert_eq!(out.imported_frames, 0);
         assert_eq!(out.imported_records, 0);
         assert!(!out.errors.is_empty());
+        drop((peer, thief, a));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -117,7 +117,7 @@ enum Cmd {
         #[command(flatten)]
         filters: Filters,
     },
-    /// Encrypted multi-device sync over LAN, Tailscale, Telegram or a shared folder
+    /// Encrypted multi-device sync over LAN, Tailscale or Telegram
     Sync {
         #[command(subcommand)]
         cmd: SyncCmd,
@@ -133,11 +133,6 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum SyncCmd {
-    /// Create a vault in a shared cloud folder and print its pairing code
-    Init {
-        #[arg(long)]
-        folder: PathBuf,
-    },
     /// Host a direct-sync vault on this computer (LAN / Tailscale) and print its pairing code
     Host,
     /// Create a Telegram-sync vault using a bot token and private channel
@@ -147,10 +142,8 @@ enum SyncCmd {
         #[arg(long)]
         chat: String,
     },
-    /// Join a vault: direct or Telegram sync with just --code, or cloud folder with --folder and --code
+    /// Join a direct or Telegram vault using its pairing code
     Join {
-        #[arg(long)]
-        folder: Option<PathBuf>,
         #[arg(long)]
         code: String,
     },
@@ -378,15 +371,6 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Sync { cmd } => match cmd {
-            SyncCmd::Init { folder } => {
-                let (cfg, code) = sync::create_vault(&folder).map_err(anyhow::Error::msg)?;
-                sync::save_config(&cfg).map_err(anyhow::Error::msg)?;
-                let mut store = Store::open(&db).msg()?;
-                store.reset_sync().msg()?;
-                let out =
-                    sync::sync_store(&mut store, &cfg).map_err(|e| anyhow::anyhow!("sync: {e}"))?;
-                print_sync(&cfg, &out, Some(&code));
-            }
             SyncCmd::Host => {
                 let (cfg, code) = sync::create_direct_vault().map_err(anyhow::Error::msg)?;
                 sync::save_config(&cfg).map_err(anyhow::Error::msg)?;
@@ -409,11 +393,8 @@ fn main() -> Result<()> {
                     sync::sync_store(&mut store, &cfg).map_err(|e| anyhow::anyhow!("sync: {e}"))?;
                 print_sync(&cfg, &out, Some(&code));
             }
-            SyncCmd::Join { folder, code } => {
-                let cfg = match folder {
-                    Some(folder) => sync::join_vault(&folder, &code).map_err(anyhow::Error::msg)?,
-                    None => sync::join_from_code(&code).map_err(anyhow::Error::msg)?,
-                };
+            SyncCmd::Join { code } => {
+                let cfg = sync::join_from_code(&code).map_err(anyhow::Error::msg)?;
                 sync::save_config(&cfg).map_err(anyhow::Error::msg)?;
                 let mut store = Store::open(&db).msg()?;
                 store.reset_sync().msg()?;
@@ -434,7 +415,6 @@ fn main() -> Result<()> {
                     return Ok(());
                 };
                 let mode = match cfg.role {
-                    sync::SyncRole::Folder => "cloud folder".to_string(),
                     sync::SyncRole::Host => format!("direct host ({})", cfg.hub_urls.join(", ")),
                     sync::SyncRole::Client => {
                         format!("direct client ({})", cfg.hub_urls.join(", "))
@@ -473,9 +453,7 @@ fn main() -> Result<()> {
                 sync::clear_config().map_err(anyhow::Error::msg)?;
                 let mut store = Store::open(&db).msg()?;
                 store.reset_sync().msg()?;
-                println!(
-                    "disconnected. Encrypted shards in the shared folder were left untouched."
-                );
+                println!("disconnected. Local encrypted frames were retained.");
             }
         },
         Cmd::Pricing { cmd } => match cmd {
@@ -559,7 +537,7 @@ fn filtered_report(db: &Path, days: u32, f: &Filters) -> Result<Report> {
 fn require_sync_config() -> Result<SyncConfig> {
     sync::load_config().ok_or_else(|| {
         anyhow::anyhow!(
-            "this device is not connected to a vault; run `widetok sync init --folder <dir>` or `widetok sync join --folder <dir> --code <code>`"
+            "this device is not connected to a vault; run `widetok sync host` or `widetok sync join --code <code>`"
         )
     })
 }

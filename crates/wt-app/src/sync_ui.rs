@@ -134,6 +134,11 @@ pub(super) fn sync_field(
         .on_edit(set)
 }
 
+const BOT_GUIDE: &str = "Open @BotFather and send /newbot. Choose a display name, then a unique username ending in bot. Copy the entire token from the reply, including the colon. If you already have a bot, use its token here.";
+const CHANNEL_GUIDE: &str = "In Telegram, choose New Channel, give it a name and select Private. Open the channel name → Edit or Manage Channel → Administrators → Add Admin. Search for the bot’s @username. Enable Post Messages and Edit Messages, then save. Leave the channel without any pinned messages.";
+const LINK_GUIDE: &str = "Post a short message in the channel. Right-click it on desktop or press and hold on mobile, then choose Copy Message Link. Paste the full link into Widetok. It finds the ID for you.";
+const PAIR_GUIDE: &str = "After connecting, choose Show pairing code → Copy. On the other computer open Sync → Use Telegram instead. Paste the code at the top and choose Join with code. Keep both apps open for the first transfer and check Devices for both computers.";
+
 fn sync_setup_card(s: &App, p: &Pal) -> El {
     let code_input = sync_field(
         "sync-code",
@@ -145,195 +150,74 @@ fn sync_setup_card(s: &App, p: &Pal) -> El {
         &s.sync_code_input,
         p,
         |s: &mut App| &mut s.sync_code_input,
-    );
+    )
+    .secure();
 
     match s.sync_mode {
-        SyncMode::Folder => {
-            let folder_input = sync_field(
-                "sync-folder",
-                "Vault folder path",
-                "Path to a folder your cloud drive syncs",
-                &s.sync_folder,
-                p,
-                |s: &mut App| &mut s.sync_folder,
-            );
-            card("sync-setup", p.primary, p)
-                .gap(10.0)
-                .child(card_header(
-                    "Sync through a cloud folder",
-                    "Point both computers at the same folder your cloud drive already syncs — Google Drive, OneDrive, iCloud Drive, Dropbox or Syncthing. Widetok writes only encrypted files there.",
-                    p,
-                ))
-                .child(el().h(4.0))
-                .child(section_label("VAULT FOLDER PATH", p))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .items_center()
-                        .child(folder_input)
-                        .child(sync_primary_button(
-                            "sync-create",
-                            "Create vault",
-                            |s: &mut App, _: &mut Tx| s.sync_create(),
-                            p,
-                        )),
-                )
-                .child(
-                    text("On your first computer choose Create vault. You'll get a pairing code to paste on the next one.")
-                        .font(st_caption())
-                        .color(p.text_muted)
-                        .wrap(),
-                )
-                .child(el().h(2.0))
-                .child(hairline(p))
-                .child(el().h(2.0))
-                .child(section_label("JOIN A VAULT FROM ANOTHER COMPUTER", p))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .items_center()
-                        .child(code_input)
-                        .child(sync_ghost_button(
-                            "sync-join",
-                            "Join vault",
-                            p.primary_hi,
-                            |s: &mut App, _: &mut Tx| s.sync_join(),
-                            p,
-                        )),
-                )
-                .child(
-                    text("Enter the same cloud folder path on both computers, then paste the pairing code.")
-                        .font(st_caption())
-                        .color(p.text_muted)
-                        .wrap(),
-                )
-                .child(sync_status_line(s, p))
-                .child(
-                    row()
-                        .pt(4.0)
-                        .gap(4.0)
-                        .flex_wrap()
-                        .child(sync_ghost_button(
-                            "sync-mode-toggle",
-                            "Use direct sync instead",
-                            p.text_secondary,
-                            |s: &mut App, _: &mut Tx| {
-                                s.sync_mode = SyncMode::Direct;
-                                s.sync_error = None;
-                            },
-                            p,
-                        ))
-                        .child(sync_ghost_button(
-                            "sync-mode-telegram",
-                            "Use Telegram instead",
-                            p.text_secondary,
-                            |s: &mut App, _: &mut Tx| {
-                                s.sync_mode = SyncMode::Telegram;
-                                s.sync_error = None;
-                            },
-                            p,
-                        )),
-                )
-        }
         SyncMode::Telegram => {
             let token_input = sync_field(
-                "sync-telegram-token",
-                "Bot token",
-                "Token from @BotFather, like 123456789:AAE...",
-                &s.sync_token,
-                p,
-                |s: &mut App| &mut s.sync_token,
-            );
+                "sync-telegram-token", "Bot token", "Paste the token from @BotFather",
+                &s.sync_token, p, |s| &mut s.sync_token,
+            ).secure();
             let chat_input = sync_field(
-                "sync-telegram-chat",
-                "Channel message link or ID",
-                "https://t.me/c/1234567890/1 or -1001234567890",
-                &s.sync_chat,
-                p,
-                |s: &mut App| &mut s.sync_chat,
+                "sync-telegram-chat", "Channel message link or ID",
+                "https://t.me/c/1234567890/2 or -1001234567890",
+                &s.sync_chat, p, |s| &mut s.sync_chat,
             );
+            let hint = if s.sync_chat.text.trim().is_empty() {
+                "Copy a post link from inside the channel. Invite links starting with t.me/+ won’t work.".into()
+            } else {
+                match sync::telegram_channel_id(&s.sync_chat.text) {
+                    Ok(id) => format!("Channel ID  {id}"),
+                    Err(e) => e,
+                }
+            };
             card("sync-setup", p.primary, p)
                 .gap(10.0)
-                .child(card_header(
-                    "Sync through Telegram",
-                    "Set up one private channel for your computers. Widetok sends encrypted usage files there.",
-                    p,
-                ))
-                .child(section_label("1   CREATE A BOT", p))
-                .child(text("Open @BotFather in Telegram and send /newbot. Choose a name and a username ending in bot. Copy the token BotFather sends you.")
-                    .font(st_caption()).color(p.text_secondary).wrap())
-                .child(token_input)
-                .child(section_label("2   ADD THE BOT TO A PRIVATE CHANNEL", p))
-                .child(text("Choose New Channel, then Private. In Manage Channel → Administrators → Add Admin, search for your bot’s @username. Allow Post Messages and Edit Messages so it can pin and update the file index.")
-                    .font(st_caption()).color(p.text_secondary).wrap())
-                .child(section_label("3   COPY A MESSAGE LINK", p))
-                .child(text("Post a test message and leave it unpinned. Right-click the message and choose Copy Message Link. Paste the full t.me/c/ link below. Widetok extracts the channel ID.")
-                    .font(st_caption()).color(p.text_secondary).wrap())
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .items_center()
-                        .flex_wrap()
-                        .child(chat_input)
-                        .child(sync_primary_button(
-                            "sync-telegram-create",
-                            "Connect Telegram",
-                            |s: &mut App, _: &mut Tx| s.sync_telegram_create(),
-                            p,
-                        )),
-                )
-                .child(sync_status_line(s, p).key("telegram-status"))
-                .child(
-                    text("Keep Widetok open for the first upload. The Sync tab shows the estimated time left.")
-                        .font(st_caption())
-                        .color(p.text_muted)
-                        .wrap(),
-                )
-                .child(el().h(2.0))
+                .child(row().w_full().items_center().gap(10.0)
+                    .child(card_header("Sync through Telegram", "One private channel for encrypted usage, profile and Showcase updates.", p).grow(1.0))
+                    .child(sync_ghost_button("sync-mode-toggle", "Use direct sync instead", p.text_secondary, |s, _| {
+                        s.sync_mode = SyncMode::Direct;
+                        s.sync_error = None;
+                    }, p)))
+                .child(section_label("ALREADY CONNECTED ON ANOTHER COMPUTER?", p))
+                .child(empty_note("On the connected computer, choose Sync → Show pairing code → Copy. Paste it here. You only need to set up the bot once.", p))
+                .child(row().w_full().gap(8.0).items_center()
+                    .child(code_input)
+                    .child(sync_ghost_button("sync-telegram-join", "Join with code", p.primary_hi, |s, _| s.sync_telegram_join(), p)))
+                .child(if s.sync_token.text.is_empty() && s.sync_chat.text.is_empty() {
+                    sync_status_line(s, p).key("join-status")
+                } else { el() })
                 .child(hairline(p))
-                .child(el().h(2.0))
-                .child(section_label("ON YOUR OTHER COMPUTER", p))
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .items_center()
-                        .child(code_input)
-                        .child(sync_ghost_button(
-                            "sync-telegram-join",
-                            "Join with code",
-                            p.primary_hi,
-                            |s: &mut App, _: &mut Tx| s.sync_telegram_join(),
-                            p,
-                        )),
-                )
-                .child(
-                    text("Copy the pairing code from the first computer’s Sync tab. Keep it private. It includes the bot token and vault key.")
-                        .font(st_caption())
-                        .color(p.text_muted)
-                        .wrap(),
-                )
-                .child(
-                    row().pt(4.0).gap(4.0).flex_wrap().child(sync_ghost_button(
-                        "sync-mode-toggle",
-                        "Use direct sync instead",
-                        p.text_secondary,
-                        |s: &mut App, _: &mut Tx| {
-                            s.sync_mode = SyncMode::Direct;
-                            s.sync_error = None;
-                        },
-                        p,
-                    )),
-                )
+                .child(card_header("Set up your first computer", "Keep the token and pairing code private. Both grant access to your bot.", p))
+                .child(section_label("1   CREATE YOUR BOT", p))
+                .child(empty_note(BOT_GUIDE, p))
+                .child(row().w_full().gap(8.0).items_center()
+                    .child(sync_ghost_button("sync-botfather", "Open @BotFather", p.primary_hi, |s, tx| {
+                        if tx.open_url("https://t.me/BotFather").is_err() {
+                            s.sync_error = Some("Search for @BotFather in Telegram.".into());
+                        }
+                    }, p))
+                    .child(token_input))
+                .child(section_label("2   CREATE A PRIVATE CHANNEL", p))
+                .child(empty_note(CHANNEL_GUIDE, p))
+                .child(section_label("3   COPY A MESSAGE LINK", p))
+                .child(empty_note(LINK_GUIDE, p))
+                .child(row().w_full().gap(8.0).items_center()
+                    .child(chat_input)
+                    .child(sync_primary_button("sync-telegram-create", "Connect Telegram", |s, _| s.sync_telegram_create(), p)))
+                .child(empty_note(&hint, p))
+                .child(if !s.sync_token.text.is_empty() || !s.sync_chat.text.is_empty() {
+                    sync_status_line(s, p).key("telegram-status")
+                } else { el() })
+                .child(section_label("4   PAIR YOUR OTHER COMPUTER", p))
+                .child(empty_note(PAIR_GUIDE, p))
         }
         SyncMode::Direct => card("sync-setup", p.primary, p)
             .gap(10.0)
             .child(card_header(
                 "Share usage across your computers",
-                "No cloud drive needed. Host the vault on your main computer, then paste its pairing code on the other one. Works over the same Wi-Fi, or over Tailscale when you're away from home.",
+                "Host on one computer and join from another over the same Wi-Fi or Tailscale.",
                 p,
             ))
             .child(el().h(4.0))
@@ -378,7 +262,7 @@ fn sync_setup_card(s: &App, p: &Pal) -> El {
                     )),
             )
             .child(
-                text("Paste the pairing code from the host computer. Sync runs automatically every few seconds while both Widetok apps are open.")
+                text("Paste the pairing code from the host computer. Widetok checks for changes every 15 seconds while both apps are open.")
                     .font(st_caption())
                     .color(p.text_muted)
                     .wrap(),
@@ -399,16 +283,6 @@ fn sync_setup_card(s: &App, p: &Pal) -> El {
                         },
                         p,
                     ))
-                    .child(sync_ghost_button(
-                        "sync-mode-toggle",
-                        "Use a cloud folder instead",
-                        p.text_secondary,
-                        |s: &mut App, _: &mut Tx| {
-                            s.sync_mode = SyncMode::Folder;
-                            s.sync_error = None;
-                        },
-                        p,
-                    )),
             ),
     }
 }
@@ -436,7 +310,6 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
     let shown_code = break_code(&code);
     let short_id: String = cfg.vault_id.chars().take(8).collect();
     let direct = matches!(cfg.role, SyncRole::Host | SyncRole::Client);
-    let telegram = cfg.role == SyncRole::Telegram;
     let (title, subtitle) = match cfg.role {
         SyncRole::Host => (
             "Hosting this vault",
@@ -445,10 +318,6 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
         SyncRole::Client => (
             "Connected to host",
             "Usage syncs automatically every few seconds while the host computer is on and Widetok is open there.",
-        ),
-        SyncRole::Folder => (
-            "Vault connected",
-            "Usage from every device on this vault is merged into this app after each sync.",
         ),
         SyncRole::Telegram => (
             "Telegram sync",
@@ -491,7 +360,6 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                         text(match cfg.role {
                             SyncRole::Host => "Direct · this computer hosts",
                             SyncRole::Client => "Direct · joins a host",
-                            SyncRole::Folder => "Cloud folder",
                             SyncRole::Telegram => "Telegram channel",
                         })
                         .font(TextStyle::new(13.0, 600.0))
@@ -512,25 +380,13 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                         .wrap()
                         .selectable(true),
                 )
-        } else if telegram {
+        } else {
             col()
                 .w_full()
                 .gap(3.0)
                 .child(section_label("TELEGRAM CHANNEL", p))
                 .child(
                     text(cfg.telegram_chat.clone())
-                        .font(st_mono(12.0, 500.0))
-                        .color(p.text_secondary)
-                        .wrap()
-                        .selectable(true),
-                )
-        } else {
-            col()
-                .w_full()
-                .gap(3.0)
-                .child(section_label("VAULT FOLDER", p))
-                .child(
-                    text(cfg.folder.display().to_string())
                         .font(st_mono(12.0, 500.0))
                         .color(p.text_secondary)
                         .wrap()
@@ -586,10 +442,8 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                 .child(
                     text(if direct {
                         "On your other computer open Sync → Join a computer that is hosting and paste this code. Anyone with this code can read this vault, so keep it between your devices."
-                    } else if telegram {
-                        "On your other computer open Sync → Use Telegram instead → Join with code and paste this. It includes the bot and channel, so keep it between your devices."
                     } else {
-                        "Paste this on your other computer under Sync → Join vault. Anyone with this code can read this vault, so keep it between your devices."
+                        "On your other computer open Sync → Use Telegram instead. Paste this code under Join with code. It contains the bot token and vault key. Keep it private."
                     })
                         .font(st_caption())
                         .color(p.text_muted)
@@ -720,6 +574,70 @@ fn sync_devices_card(report: Option<&Report>, p: &Pal) -> El {
     c
 }
 
+fn telegram_help(s: &App, p: &Pal) -> El {
+    let mut help = card("telegram-help", p.primary, p).child(
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(
+                text(if s.sync.is_some() {
+                    "Telegram setup and troubleshooting"
+                } else {
+                    "Telegram troubleshooting"
+                })
+                .font(st_card_title())
+                .color(p.text),
+            )
+            .child(sync_ghost_button(
+                "telegram-help-toggle",
+                if s.telegram_help { "Hide" } else { "Show help" },
+                p.text,
+                |s, _| s.telegram_help = !s.telegram_help,
+                p,
+            )),
+    );
+    if s.telegram_help {
+        if s.sync.is_some() {
+            help = help
+                .child(card_header("Create your bot", BOT_GUIDE, p))
+                .child(card_header("Create a private channel", CHANNEL_GUIDE, p))
+                .child(card_header("Copy a post link and connect", LINK_GUIDE, p))
+                .child(card_header("Pair another computer", PAIR_GUIDE, p))
+                .child(hairline(p));
+        }
+        for (title, body) in [
+            (
+                "Missing token",
+                "In @BotFather, send /mybots, select your bot and open API Token. Copy the token into the first computer. The other computer uses the pairing code.",
+            ),
+            (
+                "Channel unavailable",
+                "Check that you created a channel and added the bot as an administrator. Use the bot’s username when adding it. Copy a link to a post, such as https://t.me/c/1234567890/2. A channel invite link opens the channel but cannot identify a post.",
+            ),
+            (
+                "Posting or pinning failed",
+                "Open the channel’s Administrators list. Give the bot Post Messages and Edit Messages. Widetok pins a document that indexes the encrypted files. Keep it pinned and leave other messages unpinned.",
+            ),
+            (
+                "Channel already has a pin",
+                "If the pin belongs to Widetok, use the original computer’s pairing code. For a new connection, choose a fresh private channel without pins.",
+            ),
+            (
+                "Upload paused",
+                "The first upload can take several minutes. Watch the estimate in Sync. If Telegram asks you to wait, Widetok retries automatically. Leave the app open. Later checks run about every 15 seconds while idle.",
+            ),
+            (
+                "Missing data on the other computer",
+                "Update both apps. Check that their vault IDs match. Choose Scan now on the computer with new activity, then Sync now on the other one. Select All devices and a period covering that activity. Your profile and Showcase sync with the usage.",
+            ),
+        ] {
+            help = help.child(card_header(title, body, p));
+        }
+    }
+    help
+}
+
 pub(super) fn sync_tab(s: &App, p: &Pal) -> El {
     let report = s.report_current();
     let device_count = report.map(|r| r.facets.devices.len()).unwrap_or(0);
@@ -741,7 +659,6 @@ pub(super) fn sync_tab(s: &App, p: &Pal) -> El {
         None => {
             let mode = match s.sync_mode {
                 SyncMode::Direct => "setup-direct",
-                SyncMode::Folder => "setup-folder",
                 SyncMode::Telegram => "setup-telegram",
             };
             page = page.child(col().key(mode).w_full().child(sync_setup_card(s, p)));
@@ -751,6 +668,14 @@ pub(super) fn sync_tab(s: &App, p: &Pal) -> El {
                 .child(sync_connected_card(s, cfg, p))
                 .child(sync_devices_card(report, p));
         }
+    }
+    if s.sync
+        .as_ref()
+        .map_or(s.sync_mode == SyncMode::Telegram, |cfg| {
+            cfg.role == SyncRole::Telegram
+        })
+    {
+        page = page.child(telegram_help(s, p));
     }
     page
 }

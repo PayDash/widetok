@@ -272,10 +272,6 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                             sync::create_telegram_vault(&token, &chat)?.0
                         }
                         SyncAction::TelegramJoin { code } => sync::join_telegram_vault(&code)?,
-                        SyncAction::Create { folder } => sync::create_vault(Path::new(&folder))?.0,
-                        SyncAction::Join { folder, code } => {
-                            sync::join_vault(Path::new(&folder), &code)?
-                        }
                         SyncAction::Run => {
                             let cfg = config.as_ref().ok_or("Not connected to a vault.")?;
                             reload = true;

@@ -192,7 +192,6 @@ enum Job {
 enum SyncMode {
     Direct,
     Telegram,
-    Folder,
 }
 
 enum SyncAction {
@@ -200,8 +199,6 @@ enum SyncAction {
     JoinDirect { code: String },
     TelegramCreate { token: String, chat: String },
     TelegramJoin { code: String },
-    Create { folder: String },
-    Join { folder: String, code: String },
     Run,
     Leave,
 }
@@ -277,12 +274,12 @@ struct App {
     sync_last: Option<SyncOutcome>,
     telegram_progress: Option<TelegramProgress>,
     sync_error: Option<String>,
-    sync_folder: TextEdit,
     sync_code_input: TextEdit,
     sync_token: TextEdit,
     sync_chat: TextEdit,
     show_code: bool,
     sync_mode: SyncMode,
+    telegram_help: bool,
 }
 
 impl App {
@@ -437,35 +434,6 @@ impl App {
             self.sync_busy = false;
             self.sync_error = Some("Background worker is not running.".to_string());
         }
-    }
-
-    fn sync_create(&mut self) {
-        if self.sync_busy {
-            return;
-        }
-        let folder = self.sync_folder.text.trim().to_string();
-        if folder.is_empty() {
-            self.sync_error = Some("Enter the vault folder path first.".to_string());
-            return;
-        }
-        self.send_sync(SyncAction::Create { folder });
-    }
-
-    fn sync_join(&mut self) {
-        if self.sync_busy {
-            return;
-        }
-        let folder = self.sync_folder.text.trim().to_string();
-        let code = self.sync_code_input.text.trim().to_string();
-        if folder.is_empty() {
-            self.sync_error = Some("Enter the vault folder path first.".to_string());
-            return;
-        }
-        if code.is_empty() {
-            self.sync_error = Some("Paste the pairing code from your other computer.".to_string());
-            return;
-        }
-        self.send_sync(SyncAction::Join { folder, code });
     }
 
     fn sync_host(&mut self) {
@@ -628,9 +596,11 @@ impl App {
                             self.sync_last = update.outcome;
                             self.sync_error = update.error;
                             if !had && self.sync.is_some() {
-                                self.show_code = true;
+                                self.show_code = self
+                                    .sync
+                                    .as_ref()
+                                    .is_some_and(|cfg| cfg.role == SyncRole::Host);
                                 self.sync_code_input = TextEdit::default();
-                                self.sync_folder = TextEdit::default();
                                 self.sync_token = TextEdit::default();
                                 self.sync_chat = TextEdit::default();
                             }
@@ -752,12 +722,12 @@ fn init() -> App {
         sync_last: None,
         telegram_progress: None,
         sync_error: None,
-        sync_folder: TextEdit::default(),
         sync_code_input: TextEdit::default(),
         sync_token: TextEdit::default(),
         sync_chat: TextEdit::default(),
         show_code: false,
         sync_mode: SyncMode::Direct,
+        telegram_help: false,
     }
 }
 
@@ -3859,7 +3829,6 @@ fn scene_year(s: &mut App) {
 fn scene_sync(s: &mut App) {
     s.tab = Tab::Sync;
     s.sync = None;
-    s.sync_folder = TextEdit::new("C:\\Users\\You\\Google Drive\\WidetokVault");
 }
 
 fn scene_sync_on(s: &mut App) {
@@ -4149,12 +4118,12 @@ mod tests {
             sync_last: None,
             telegram_progress: None,
             sync_error: None,
-            sync_folder: TextEdit::default(),
             sync_code_input: TextEdit::default(),
             sync_token: TextEdit::default(),
             sync_chat: TextEdit::default(),
             show_code: false,
             sync_mode: SyncMode::Direct,
+            telegram_help: false,
         };
         (app, job_rx, msg_tx)
     }
@@ -4765,7 +4734,7 @@ mod tests {
         let mut rt = Runtime::new(app, view, (1280.0, 1000.0), env());
         rt.frame(0.0);
         assert!(rt.presented("sync-setup").is_some());
-        assert!(rt.presented("sync-mode-toggle").is_some());
+        assert!(rt.presented("sync-mode-telegram").is_some());
         rt.click("sync-host");
         assert!(rt.state.sync_busy);
         match jobs.try_recv() {
@@ -4838,19 +4807,12 @@ mod tests {
     }
 
     #[test]
-    fn sync_setup_toggles_folder_mode_and_joins_direct_host() {
+    fn sync_setup_switches_modes_and_joins_direct_host() {
         let (mut app, jobs, _msgs) = test_app(fixture(30, 7152));
         app.tab = Tab::Sync;
         app.sync_code_input = TextEdit::new("V1RVMdirectcode");
         let mut rt = Runtime::new(app, view, (1280.0, 1000.0), env());
         rt.frame(0.0);
-        rt.click("sync-mode-toggle");
-        assert!(rt.state.sync_mode == SyncMode::Folder);
-        rt.invalidate();
-        rt.frame(0.016);
-        assert!(rt.presented("sync-folder").is_some());
-        assert!(rt.presented("sync-create").is_some());
-        assert!(rt.presented("sync-join").is_some());
         rt.click("sync-mode-telegram");
         assert!(rt.state.sync_mode == SyncMode::Telegram);
         rt.invalidate();
@@ -4859,6 +4821,8 @@ mod tests {
         assert!(rt.presented("sync-telegram-chat").is_some());
         assert!(rt.presented("sync-telegram-create").is_some());
         assert!(rt.presented("sync-telegram-join").is_some());
+        assert!(rt.presented("sync-botfather").is_some());
+        assert!(rt.presented("telegram-help-toggle").is_some());
         rt.click("sync-mode-toggle");
         assert!(rt.state.sync_mode == SyncMode::Direct);
         rt.invalidate();
@@ -4912,10 +4876,13 @@ mod tests {
         .unwrap();
         assert!(rt.state.drain());
         assert!(rt.state.sync.is_some());
-        assert!(rt.state.show_code);
+        assert!(!rt.state.show_code);
         rt.invalidate();
         rt.frame(0.016);
         assert!(rt.presented("sync-connected").is_some());
+        assert!(rt.find("sync-code-value").is_none());
+        rt.click("sync-toggle-code");
+        rt.frame(0.032);
         assert!(rt.presented("sync-code-value").is_some());
         assert!(rt.presented("sync-toggle-code").is_some());
     }
