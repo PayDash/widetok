@@ -118,6 +118,7 @@ enum Chart {
 #[derive(Default)]
 pub(super) struct Profile {
     pub device: Option<String>,
+    pub lifetime: bool,
     pub pending_identity: bool,
     pub loading_since: Option<Instant>,
     pub recent: Vec<(Option<String>, Box<ProfileStats>)>,
@@ -135,6 +136,14 @@ pub(super) struct Profile {
 }
 
 impl Profile {
+    pub fn reset_period(&mut self, lifetime: bool) {
+        self.lifetime = lifetime;
+        self.recent.clear();
+        self.stats = None;
+        self.loading_since = None;
+        self.preview = false;
+    }
+
     pub fn load(marks: &Marks) -> Self {
         Self::read(&settings_path(), marks)
     }
@@ -388,7 +397,14 @@ fn header(s: &App, stats: &ProfileStats, p: &Pal) -> El {
             col()
                 .items_end()
                 .gap(3.0)
-                .child(section_label("LIFETIME TOKENS", p))
+                .child(section_label(
+                    if profile.lifetime {
+                        "LIFETIME TOKENS"
+                    } else {
+                        "PERIOD TOKENS"
+                    },
+                    p,
+                ))
                 .child(
                     text(fmt_tokens(stats.totals.tokens))
                         .font(st_hero())
@@ -424,13 +440,13 @@ fn records(stats: &ProfileStats, p: &Pal) -> El {
         ),
         (
             "Longest streak",
-            format!("{} days", stats.longest),
+            day_count(stats.longest),
             "Most consecutive days with recorded calls".into(),
         ),
         (
             "Current streak",
-            format!("{} days", stats.current),
-            "Consecutive days ending today or yesterday".into(),
+            day_count(stats.current),
+            "Consecutive days ending on the last day of the period or the day before".into(),
         ),
         (
             "Session span",
@@ -464,7 +480,16 @@ fn records(stats: &ProfileStats, p: &Pal) -> El {
     strip
 }
 
-fn chart_view(days: &[DayPoint], chart: Chart, p: &Pal) -> El {
+fn chart_view(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
+    let days = &stats.daily;
+    if !stats.hourly.is_empty() {
+        let hours: Vec<_> = stats.hourly.chunks(1).collect();
+        return bars(&hours, chart == Chart::Cumulative, p);
+    }
+    if days.len() <= 7 && chart != Chart::Weekly {
+        let points: Vec<_> = days.chunks(1).collect();
+        return bars(&points, chart == Chart::Cumulative, p);
+    }
     let offset = days
         .first()
         .and_then(|d| d.day.parse::<NaiveDate>().ok())
@@ -497,7 +522,7 @@ fn chart_view(days: &[DayPoint], chart: Chart, p: &Pal) -> El {
     let plot = if chart == Chart::Daily {
         heatmap(&weeks, offset, p)
     } else {
-        weekly(&weeks, chart == Chart::Cumulative, p)
+        bars(&weeks, chart == Chart::Cumulative, p)
     };
     col().gap(6.0).child(months).child(plot)
 }
@@ -554,7 +579,7 @@ fn heatmap(weeks: &[&[DayPoint]], offset: usize, p: &Pal) -> El {
     grid
 }
 
-fn weekly(weeks: &[&[DayPoint]], cumulative: bool, p: &Pal) -> El {
+fn bars(weeks: &[&[DayPoint]], cumulative: bool, p: &Pal) -> El {
     let mut total = 0;
     let points = weeks
         .iter()
@@ -576,6 +601,8 @@ fn weekly(weeks: &[&[DayPoint]], cumulative: bool, p: &Pal) -> El {
         let h = 3.0 + 113.0 * tokens as f32 / peak.max(1) as f32;
         let label = if cumulative {
             format!("Through {}", week[week.len() - 1].day)
+        } else if week.len() == 1 {
+            week[0].day.clone()
         } else {
             format!("{} – {}", week[0].day, week[week.len() - 1].day)
         };
@@ -595,14 +622,29 @@ fn weekly(weeks: &[&[DayPoint]], cumulative: bool, p: &Pal) -> El {
 
 fn activity(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
     let days = &stats.daily;
+    let chart = if chart == Chart::Weekly && days.len() <= 7 {
+        Chart::Daily
+    } else {
+        chart
+    };
     let total = days.iter().map(|d| d.tokens).sum::<u64>();
     let active = days.iter().filter(|d| d.calls > 0).count();
     let mut controls = row().items_center().gap(4.0);
     for (name, mode) in [
-        ("Daily", Chart::Daily),
+        (
+            if stats.hourly.is_empty() {
+                "Daily"
+            } else {
+                "Hourly"
+            },
+            Chart::Daily,
+        ),
         ("Weekly", Chart::Weekly),
         ("Cumulative", Chart::Cumulative),
     ] {
+        if mode == Chart::Weekly && days.len() <= 7 {
+            continue;
+        }
         controls = controls.child(filter_chip(
             format!("profile-{name}"),
             name.into(),
@@ -627,7 +669,7 @@ fn activity(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
                 .child(card_header("Token activity", &range, p).grow(1.0))
                 .child(controls),
         )
-        .child(chart_view(days, chart, p))
+        .child(chart_view(stats, chart, p))
         .child(
             row()
                 .w_full()
@@ -635,14 +677,19 @@ fn activity(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
                 .gap(10.0)
                 .child(
                     text(format!(
-                        "{} tokens  ·  {active} active days",
-                        fmt_int(total)
+                        "{} tokens  ·  {active} active {}",
+                        fmt_int(total),
+                        if active == 1 { "day" } else { "days" }
                     ))
                     .font(st_caption())
                     .color(p.text_secondary),
                 )
                 .child(el().grow(1.0))
-                .child(text("Last 365 days").font(st_caption()).color(p.text_muted)),
+                .child(
+                    text(day_count(days.len() as u32))
+                        .font(st_caption())
+                        .color(p.text_muted),
+                ),
         )
 }
 
@@ -714,8 +761,8 @@ fn preview(s: &App, stats: &ProfileStats, p: &Pal) -> El {
     if !profile.hide_activity {
         image = image
             .child(hairline(p))
-            .child(section_label("TOKEN ACTIVITY   ·   LAST 365 DAYS", p))
-            .child(chart_view(&stats.daily, profile.chart, p));
+            .child(section_label("TOKEN ACTIVITY", p))
+            .child(chart_view(stats, profile.chart, p));
     }
     image = image.child(
         row()
@@ -789,13 +836,16 @@ fn insights(title: &'static str, rows: impl Iterator<Item = (String, String)>, p
 }
 
 fn select_device(s: &mut App, device: Option<String>) {
+    let end = s
+        .profile_period()
+        .map(|period| period.dates(Local::now().date_naive()).1.to_string())
+        .unwrap_or_else(today_key);
     let profile = &mut s.profile;
     if profile.device == device {
         return;
     }
     let previous = std::mem::replace(&mut profile.device, device);
-    let today = today_key();
-    let fresh = |stats: &ProfileStats| stats.daily.last().is_some_and(|day| day.day == today);
+    let fresh = |stats: &ProfileStats| stats.daily.last().is_some_and(|day| day.day == end);
     if profile.loading_since.is_none()
         && let Some(Ok(stats)) = &profile.stats
         && fresh(stats)
@@ -853,6 +903,17 @@ fn toolbar(s: &App, p: &Pal) -> El {
         .items_center()
         .gap(10.0)
         .child(devices)
+        .child(filter_chip(
+            "profile-lifetime".into(),
+            "Lifetime".into(),
+            profile.lifetime,
+            p.primary,
+            |s, _| {
+                s.profile.reset_period(!s.profile.lifetime);
+                s.load_profile();
+            },
+            p,
+        ))
         .child(ghost(
             "profile-edit",
             "Edit profile",

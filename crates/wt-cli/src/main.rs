@@ -530,6 +530,7 @@ fn filtered_report(db: &Path, days: u32, f: &Filters) -> Result<Report> {
         days,
         device,
         agent,
+        period: None,
     };
     store.report_query(&query).msg()
 }

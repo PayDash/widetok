@@ -4,7 +4,7 @@ Widetok tracks AI token usage and estimated costs across your Mac and Windows co
 
 [Run locally](#run) · [Dashboard](#dashboard) · [Profile](#profile) · [Subscription allowances](#subscription-allowances) · [Telegram setup](#telegram-setup) · [Supported agents](#agents-and-attribution)
 
-![Widetok Overview showing daily token usage, estimated costs and a Mac and Windows PC side by side](docs/dashboard/overview.webp)
+![Widetok Overview showing hourly token usage, estimated costs and a Mac and Windows PC side by side](docs/dashboard/overview.webp)
 
 *The dashboard screenshots use sample data, including fictional devices, projects, subscription readings and a profile.*
 
@@ -57,8 +57,10 @@ Data lives in `%APPDATA%\Widetok` (Windows), `~/Library/Application Support/Wide
 
 ## Dashboard
 
-- **Overview** – choose **Today**, **This week** (Monday through today) or **This month** (first of the month through today) for the headline. The comparison uses the preceding calendar day, week or month. The top bar controls the trailing period for the other cards, charts and tables.
-- **Agents / Models / Projects / Tools / Sessions** – ranked breakdowns and recent sessions for 7, 30, 90 or 365 local calendar days, including today. Filter by device and agent. The cost tile flags calls with missing prices.
+Choose **Today**, **This week**, **This month** or **This year** to filter every usage tab. The left arrow goes back one period, the right arrow moves forward and clicking the selected period returns to the current one. Weeks start on Monday. Dates use your computer's local time. The CLI still accepts trailing windows through `--days`.
+
+- **Overview** – compare usage with the preceding calendar period. The chart groups a day by hour, weeks and months by day, and a year by week. The cost tile flags calls with missing prices.
+- **Agents / Models / Projects / Tools / Sessions** – see ranked breakdowns and recent sessions for the selected period. Filter by device and agent.
 - **Devices** – every known computer, including ones with no recorded activity in the period, with its name and operating system. Device and agent filters on other tabs do not narrow this comparison.
 - **Themes** – Widetok (blue on navy) and Noir (black / white / gray with low-contrast blue, red and green accents). The choice is remembered in `<data dir>/theme`.
 - **Live data** – a worker scans changed logs at startup and every 60 seconds while the desktop is open. The title bar shows the last successful scan. Use **Scan now** for an immediate refresh. Set `WIDETOK_NO_AUTOSCAN=1` to disable automatic scans. Each scan checks file size and modification time, including SQLite WAL files. A changed file is parsed again and duplicate usage IDs are ignored.
@@ -72,15 +74,15 @@ Rank skills by calls, turn tokens or known cost. Each skill receives the tokens 
 
 ## Profile
 
-Open **Profile** for lifetime tokens, the highest daily total, streaks and the longest session span. The span measures the time between the first and last recorded calls in a session. A streak counts consecutive local days with calls and stays current through the day after the last call. Choose **All devices** or a single computer. The profile has its own device selection and uses all history in the local database, including imported usage.
+Open **Profile** for the selected period’s tokens, the highest daily total, streaks and the longest session span. The span measures the time between the first and last recorded calls in a session. A streak counts consecutive local days with calls and stays current through the day after the last call. Choose **All devices** or a single computer. Select **Lifetime** to see totals for all history in the local database, including imported usage. The lifetime chart covers the last 365 days.
 
-![Widetok Profile with lifetime tokens, streaks, a year of daily activity and three sample projects](docs/dashboard/profile.webp)
+![Widetok Profile with daily tokens, streaks and hourly activity](docs/dashboard/profile.webp)
 
-Switch between **Daily**, **Weekly** and **Cumulative** for the last 365 days. Hover over a day for its exact token and call counts. Agents and models rank by tokens. Tools and skills rank by calls. Widetok reads skill names from structured tool calls and explicit reads of a skill’s `SKILL.md`. Completed ZCode and OpenCode calls use the matching message metadata. Failed calls with a recorded failure status are excluded for those agents. Calls with no recoverable name are counted separately. A scan can repair earlier attribution from available logs without adding another usage record.
+Switch between **Daily**, **Weekly** and **Cumulative** views for longer ranges. A single day shows hourly usage. Hover over a point for its token count. Agents and models rank by tokens. Tools and skills rank by calls. Widetok reads skill names from structured tool calls and explicit reads of a skill’s `SKILL.md`. Completed ZCode and OpenCode calls use the matching message metadata. Failed calls with a recorded failure status are excluded for those agents. Calls with no recoverable name are counted separately. A scan can repair earlier attribution from available logs without adding another usage record.
 
 Use **Edit profile** to set your nickname, username, bio, HTTPS link and photo. In **Showcase**, choose a suggested project or **Add project** to create a card. Each of the three cards can have its own picture, name, bio and GitHub repository. Enter a GitHub URL or `owner/repo`, or leave the field blank to hide the link. Choose **Edit** on a card to change or remove it. Photos and project pictures accept PNG, JPEG and WebP up to 5 MB. These settings live in `<data dir>/profile.json`. Paired computers exchange the profile, avatar and Showcase through the same encrypted vault as usage. Install the updated app on each computer. Each field syncs independently, with the latest edit winning when both computers change the same field. Showcase cards sync as a single list. Removing a photo or project also syncs. Leaving a vault preserves the local profile.
 
-**Preview & share** lets you hide the bio, records or activity before saving a PNG. The preview includes your identity and lifetime token total. Project names, links, device names, costs, subscription details and usage rankings stay outside the export.
+**Preview & share** lets you hide the bio, records or activity before saving a PNG. The preview includes your identity and the displayed token total. Project names, links, device names, costs, subscription details and usage rankings stay outside the export.
 
 ## Subscription allowances
 
@@ -174,7 +176,7 @@ cargo run -p wt-app -- --snap target/ui-widetok.png
 cargo run -p wt-app -- --scene noir --snap target/ui-noir.png
 ```
 
-Scenes include `noir`, `noir-overview`, `cost`, `agents`, `models`, `projects`, `devices`, `tools`, `skills`, `sessions`, `profile`, `allowances`, `year`, `sync`, `sync-on`, and `sync-telegram`.
+Scenes include `yesterday`, `week`, `month`, `noir`, `noir-overview`, `cost`, `agents`, `models`, `projects`, `devices`, `tools`, `skills`, `sessions`, `profile`, `allowances`, `year`, `sync`, `sync-on`, and `sync-telegram`.
 
 ## Agents and attribution
 

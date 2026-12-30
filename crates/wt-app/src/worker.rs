@@ -66,7 +66,7 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
     let db = default_db_path();
     let mut store: Option<Store> = None;
     let mut config: Option<SyncConfig> = sync::load_config();
-    let mut last_query = Query::days(30);
+    let mut last_query = Query::calendar(Period::Day(0));
     let mut sync_failed = false;
     let mut telegram: Option<TelegramProgress> = None;
     let autoscan = std::env::var_os("WIDETOK_NO_AUTOSCAN").is_none();
@@ -163,11 +163,11 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
             _ => job,
         };
         match job {
-            Job::Profile(device) => {
+            Job::Profile(device, period) => {
                 let result = ensure_store(&mut store, &db)
-                    .and_then(|store| store.profile(device.clone()))
+                    .and_then(|store| store.profile_period(device.clone(), period))
                     .map(Box::new);
-                deliver(&out, &slot, Msg::Profile(device, result));
+                deliver(&out, &slot, Msg::Profile(device, period, result));
             }
             Job::Sessions {
                 query,

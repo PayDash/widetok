@@ -36,11 +36,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{Pal, ThemeId};
 use wt_core::Pricing;
-use wt_store::report::{DayPoint, DeviceInfo, Query, Report, Row, ToolRow};
+use wt_store::report::{DayPoint, DeviceInfo, Period, Query, Report, Row, ToolRow};
 use wt_store::sync::{self, SyncConfig, SyncOutcome, SyncRole, TelegramProgress};
 use wt_store::{Store, default_db_path, pricing_cache_path};
 
-const PERIODS: [u32; 4] = [7, 30, 90, 365];
 const SIDEBAR_W: f32 = 232.0;
 const RAIL_W: f32 = 68.0;
 /// Height of the app-drawn titlebar; matches the `Titlebar` handed to Rune.
@@ -165,7 +164,7 @@ impl Metric {
 }
 
 enum Job {
-    Profile(Option<String>),
+    Profile(Option<String>, Option<Period>),
     Load {
         query: Query,
     },
@@ -212,6 +211,7 @@ struct SyncUpdate {
 enum Msg {
     Profile(
         Option<String>,
+        Option<Period>,
         Result<Box<wt_store::report::ProfileStats>, String>,
     ),
     Loaded(Box<Report>),
@@ -239,9 +239,8 @@ type WakeSlot = Arc<Mutex<Option<Waker>>>;
 
 struct App {
     tab: Tab,
-    period: u32,
+    period: Period,
     metric: Metric,
-    headline: Headline,
     skill_sort: skills::Sort,
     filter_device: Option<String>,
     filter_agent: Option<String>,
@@ -285,7 +284,8 @@ struct App {
 impl App {
     fn query(&self) -> Query {
         Query {
-            days: self.period,
+            period: Some(self.period),
+            days: 0,
             device: if self.tab == Tab::Devices {
                 None
             } else {
@@ -321,10 +321,17 @@ impl App {
         }
     }
 
+    fn profile_period(&self) -> Option<Period> {
+        (!self.profile.lifetime).then_some(self.period)
+    }
+
     fn load_profile(&mut self) {
         if self
             .jobs
-            .send(Job::Profile(self.profile.device.clone()))
+            .send(Job::Profile(
+                self.profile.device.clone(),
+                self.profile_period(),
+            ))
             .is_err()
         {
             self.profile.loading_since = None;
@@ -352,7 +359,7 @@ impl App {
         self.session_results = None;
         self.error = None;
         let query = self.query();
-        let day = today_key();
+        let day = self.period.dates(Local::now().date_naive()).1.to_string();
         let matches = |r: &Report| r.matches(&query) && r.to_day == day;
         if !self.report.as_ref().is_some_and(matches)
             && let Some(index) = self.recent_reports.iter().position(matches)
@@ -382,11 +389,13 @@ impl App {
         self.loading = false;
     }
 
-    fn set_period(&mut self, days: u32) {
-        if self.period == days {
+    fn set_period(&mut self, period: Period) {
+        if self.period == period && !self.profile.lifetime {
             return;
         }
-        self.period = days;
+        self.period = period;
+        self.profile.reset_period(false);
+        self.session_detail = None;
         self.reload();
     }
 
@@ -514,8 +523,8 @@ impl App {
                 Ok(msg) => {
                     changed = true;
                     match msg {
-                        Msg::Profile(device, result) => {
-                            if device == self.profile.device {
+                        Msg::Profile(device, period, result) => {
+                            if device == self.profile.device && period == self.profile_period() {
                                 self.profile.stats = Some(result);
                                 self.profile.loading_since = None;
                             }
@@ -660,15 +669,18 @@ fn save_theme(theme: ThemeId) {
     let _ = std::fs::write(dir.join("theme"), theme.as_str());
 }
 
-fn initial_report(days: u32) -> Option<Report> {
+fn initial_report(period: Period) -> Option<Report> {
     let db = default_db_path();
     if !db.is_file() {
         return Some(Report {
-            days,
+            period: Some(period),
             ..Report::default()
         });
     }
-    Store::open(&db).ok()?.report(days).ok()
+    Store::open(&db)
+        .ok()?
+        .report_query(&Query::calendar(period))
+        .ok()
 }
 
 fn init() -> App {
@@ -686,16 +698,15 @@ fn init() -> App {
     let marks = Marks::load(noop_waker());
     App {
         tab: Tab::Overview,
-        period: 30,
+        period: Period::Day(0),
         metric: Metric::Tokens,
-        headline: Headline::Today,
         skill_sort: skills::Sort::Calls,
         filter_device: None,
         filter_agent: None,
         theme,
         saved_theme: theme,
         sidebar_open: true,
-        report: headless.then(|| initial_report(30)).flatten(),
+        report: headless.then(|| initial_report(Period::Day(0))).flatten(),
         scan: None,
         session_search: TextEdit::default(),
         session_page: 0,
@@ -856,6 +867,14 @@ fn fmt_when(ts_ms: i64) -> String {
     }
 }
 
+fn day_count(n: u32) -> String {
+    if n == 1 {
+        "1 day".to_string()
+    } else {
+        format!("{n} days")
+    }
+}
+
 fn day_label(day: &str, period: u32) -> String {
     let Ok(date) = NaiveDate::parse_from_str(day, "%Y-%m-%d") else {
         return day.to_string();
@@ -865,12 +884,6 @@ fn day_label(day: &str, period: u32) -> String {
     } else {
         date.format("%b %-d").to_string()
     }
-}
-
-fn weekday_short(day: &str) -> String {
-    NaiveDate::parse_from_str(day, "%Y-%m-%d")
-        .map(|d| d.format("%a").to_string())
-        .unwrap_or_default()
 }
 
 fn today_key() -> String {
@@ -901,48 +914,6 @@ fn friendly_range(from: &str, to: &str) -> String {
         }
     } else {
         format!("{} – {}", a.format("%b %-d, %Y"), b.format("%b %-d, %Y"))
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Headline {
-    Today,
-    Week,
-    Month,
-}
-
-impl Headline {
-    fn range(self, end: NaiveDate) -> (NaiveDate, NaiveDate) {
-        let start = match self {
-            Self::Today => end,
-            Self::Week => end - chrono::Days::new(end.weekday().num_days_from_monday().into()),
-            Self::Month => end.with_day(1).unwrap(),
-        };
-        let previous = match self {
-            Self::Today => start - chrono::Days::new(1),
-            Self::Week => start - chrono::Days::new(7),
-            Self::Month => start - chrono::Months::new(1),
-        };
-        (start, previous)
-    }
-
-    fn totals(self, r: &Report, end: NaiveDate) -> (DayPoint, u64) {
-        let (start, previous) = self.range(end);
-        let mut current = DayPoint::default();
-        let mut prev_tokens = 0;
-        for day in &r.calendar {
-            let Ok(date) = day.day.parse::<NaiveDate>() else {
-                continue;
-            };
-            if date >= start && date <= end {
-                current.tokens += day.tokens;
-                current.cost_micros += day.cost_micros;
-                current.calls += day.calls;
-            } else if date >= previous && date < start {
-                prev_tokens += day.tokens;
-            }
-        }
-        (current, prev_tokens)
     }
 }
 
@@ -1585,68 +1556,115 @@ fn sidebar_toggle(open: bool, p: &Pal) -> El {
         .child(svg_icon(&ic::PANEL, 18.0).color(if open { p.text_secondary } else { p.primary_hi }))
 }
 
-fn period_label(days: u32) -> String {
-    if days >= 365 {
-        "1y".to_string()
-    } else {
-        format!("{days}d")
+fn period_caption(s: &App) -> String {
+    if s.tab == Tab::Profile && s.profile.lifetime {
+        return "Lifetime".into();
     }
+    let (first, last) = s.period.dates(Local::now().date_naive());
+    friendly_range(&first.to_string(), &last.to_string())
 }
 
-fn period_name(days: u32) -> String {
-    if days >= 365 {
-        "Last year".to_string()
-    } else {
-        format!("Last {days} days")
-    }
-}
-
-fn period_picker(current: u32, p: &Pal) -> El {
+fn period_picker(s: &App, p: &Pal) -> El {
+    let current = s.period;
+    let lifetime = s.tab == Tab::Profile && s.profile.lifetime;
+    let offset = current.offset();
     let mut seg = row()
         .padding(3.0)
         .gap(2.0)
+        .items_center()
         .radius(12.0)
         .fill(p.card_lo.alpha(0.85))
-        .border(1.0, p.border_soft)
-        .box_shadow(glow_shadow(p.shadow.alpha(0.6), 2.0, 8.0, -2.0));
-    for days in PERIODS {
-        let active = days == current;
-        let short = period_label(days);
-        let mut b = row()
-            .key(format!("period-{days}"))
+        .border(1.0, p.border_soft);
+    let arrow =
+        |key: &'static str, label: &'static str, symbol: &'static str, next: Option<u16>| {
+            let mut button =
+                row()
+                    .key(key)
+                    .role("button")
+                    .label(label)
+                    .size(28.0, 30.0)
+                    .center()
+                    .radius(9.0)
+                    .child(text(symbol).font(TextStyle::new(19.0, 500.0)).color(
+                        if next.is_some() {
+                            p.text
+                        } else {
+                            p.text_muted.alpha(0.45)
+                        },
+                    ));
+            if let Some(n) = next {
+                button = button
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(p.card)
+                    .help(label)
+                    .on_press(move |s: &mut App, _: &mut Tx| s.set_period(current.with_offset(n)));
+            }
+            button
+        };
+    seg = seg.child(arrow(
+        "period-prev",
+        "Previous period",
+        "‹",
+        offset.checked_add(1),
+    ));
+    for (key, unit, present, previous, older) in [
+        ("day", Period::Day(0), "Today", "Yesterday", "Day"),
+        ("week", Period::Week(0), "This week", "Last week", "Week"),
+        (
+            "month",
+            Period::Month(0),
+            "This month",
+            "Last month",
+            "Month",
+        ),
+        ("year", Period::Year(0), "This year", "Last year", "Year"),
+    ] {
+        let active = !lifetime && current.with_offset(0) == unit;
+        let label = match (active, offset) {
+            (false, _) | (_, 0) => present,
+            (_, 1) => previous,
+            _ => older,
+        };
+        let mut button = row()
+            .key(format!("period-{key}"))
             .role("button")
-            .label(period_name(days))
+            .label(label)
             .h(30.0)
-            .px(11.0)
+            .px(10.0)
             .center()
             .radius(9.0)
             .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut App, _: &mut Tx| s.set_period(days));
+            .on_press(move |s: &mut App, _: &mut Tx| s.set_period(unit));
         if active {
-            b = b
+            button = button
                 .fill(p.primary)
                 .linear_gradient(
                     PI,
                     [(0.0, p.primary_hi), (0.45, p.primary), (1.0, p.primary_lo)],
                 )
-                .box_shadow(glow_shadow(p.glow.alpha(0.6), 4.0, 14.0, -4.0))
-                .child(
-                    text(short)
-                        .font(TextStyle::new(12.0, 700.0).features("'tnum' 1"))
-                        .color(p.on_primary)
-                        .single_line(),
-                );
+                .box_shadow(glow_shadow(p.glow.alpha(0.6), 4.0, 14.0, -4.0));
         } else {
-            b = b.hover_fill(p.card).press_scale(0.96).child(
-                text(short)
-                    .font(TextStyle::new(12.0, 500.0).features("'tnum' 1"))
-                    .color(p.text_secondary)
-                    .single_line(),
-            );
+            button = button.hover_fill(p.card).press_scale(0.96);
         }
-        seg = seg.child(b);
+        seg = seg.child(
+            button.child(
+                text(label)
+                    .font(TextStyle::new(12.0, if active { 700.0 } else { 500.0 }))
+                    .color(if active {
+                        p.on_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .single_line(),
+            ),
+        );
     }
-    seg
+    seg.child(arrow(
+        "period-next",
+        "Next period",
+        "›",
+        offset.checked_sub(1),
+    ))
 }
 
 fn filter_chip(
@@ -1872,11 +1890,8 @@ fn scan_button(s: &App, p: &Pal) -> El {
 /// (Windows) or traffic lights at the leading edge (macOS), so the editable
 /// content is padded clear of `leading`/`trailing`. The band drags the window.
 fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32, narrow: bool) -> El {
-    let current = s.report_current();
-    let caption = match current {
-        Some(r) => friendly_range(&r.from_day, &r.to_day),
-        None => period_name(s.period),
-    };
+    let show_period = !matches!(s.tab, Tab::Sync | Tab::Allowances);
+    let caption = period_caption(s);
     let updated = s
         .scan
         .as_ref()
@@ -1939,7 +1954,7 @@ fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32, narrow: bool) -> E
             sidebar_toggle(s.sidebar_open, p)
         })
         .child(tab);
-    let bar = if narrow || s.tab == Tab::Profile {
+    let bar = if narrow || !show_period {
         bar
     } else {
         bar.child(
@@ -1952,7 +1967,7 @@ fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32, narrow: bool) -> E
     };
     bar.child(el().grow(1.0).min_w(0.0)).child(
         right
-            .child(if updated.is_empty() {
+            .child(if updated.is_empty() || (narrow && show_period) {
                 el()
             } else {
                 text(updated)
@@ -1960,10 +1975,10 @@ fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32, narrow: bool) -> E
                     .color(p.text_muted)
                     .single_line()
             })
-            .child(if matches!(s.tab, Tab::Profile | Tab::Allowances) {
-                el()
+            .child(if show_period && !narrow {
+                period_picker(s, p)
             } else {
-                period_picker(s.period, p)
+                el()
             })
             .child(scan_button(s, p)),
     )
@@ -2066,249 +2081,6 @@ fn entries_devices(r: &Report, p: &Pal) -> Vec<Entry> {
     entries
 }
 
-fn today_hero(r: &Report, period: Headline, p: &Pal, narrow: bool) -> El {
-    let end = r
-        .to_day
-        .parse::<NaiveDate>()
-        .unwrap_or_else(|_| Local::now().date_naive());
-    let today_name = end.to_string();
-    let (start, _) = period.range(end);
-    let (today, prev_tokens) = period.totals(r, end);
-    let (dt, dc) = delta_chip(delta(today.tokens as f64, prev_tokens as f64), false, p);
-    let mut choices = row().items_center().gap(4.0).flex_wrap().child(
-        el().size(6.0, 6.0)
-            .radius(3.0)
-            .fill(p.primary_hi)
-            .box_shadow(glow_shadow(p.glow.alpha(0.8), 0.0, 8.0, 1.0)),
-    );
-    for (key, label, range) in [
-        ("today", "Today", Headline::Today),
-        ("week", "This week", Headline::Week),
-        ("month", "This month", Headline::Month),
-    ] {
-        choices = choices.child(filter_chip(
-            format!("headline-{key}"),
-            label.into(),
-            period == range,
-            p.primary,
-            move |s, _| s.headline = range,
-            p,
-        ));
-    }
-    let comparison = match period {
-        Headline::Today => "vs yesterday",
-        Headline::Week => "vs last week",
-        Headline::Month => "vs last month",
-    };
-    let left = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(9.0)
-        .child(choices)
-        .child(
-            row()
-                .items_end()
-                .flex_wrap()
-                .gap(10.0)
-                .child(
-                    text(fmt_tokens(today.tokens))
-                        .font(st_hero())
-                        .text_gradient(Gradient::linear(
-                            PI,
-                            [(0.0, p.text), (0.55, p.text), (1.0, p.primary_hi)],
-                        ))
-                        .single_line(),
-                )
-                .child(
-                    text("tokens")
-                        .font(TextStyle::new(13.0, 500.0))
-                        .color(p.text_secondary)
-                        .mb(8.0)
-                        .single_line(),
-                )
-                .child(
-                    row()
-                        .h(24.0)
-                        .px(8.0)
-                        .center()
-                        .radius(7.0)
-                        .fill(p.bg.alpha(0.55))
-                        .border(1.0, p.border_soft)
-                        .mb(7.0)
-                        .child(
-                            text(fmt_int(today.tokens))
-                                .font(st_mono(11.0, 500.0))
-                                .color(p.text_secondary)
-                                .single_line(),
-                        ),
-                ),
-        )
-        .child(
-            row()
-                .items_center()
-                .flex_wrap()
-                .gap(8.0)
-                .child(pill(&dt, dc))
-                .child(
-                    text(comparison)
-                        .font(st_caption())
-                        .color(p.text_muted)
-                        .single_line(),
-                )
-                .child(
-                    el().size(3.0, 3.0)
-                        .radius(1.5)
-                        .fill(p.text_muted.alpha(0.6)),
-                )
-                .child(
-                    text(fmt_usd(today.cost_micros))
-                        .font(TextStyle::new(12.5, 600.0).features("'tnum' 1"))
-                        .color(p.text)
-                        .single_line(),
-                )
-                .child(
-                    el().size(3.0, 3.0)
-                        .radius(1.5)
-                        .fill(p.text_muted.alpha(0.6)),
-                )
-                .child(
-                    text(format!("{} calls", fmt_int(today.calls)))
-                        .font(TextStyle::new(12.5, 500.0).features("'tnum' 1"))
-                        .color(p.text_secondary)
-                        .single_line(),
-                ),
-        );
-
-    let first = if period == Headline::Today {
-        end - chrono::Days::new(6)
-    } else {
-        start
-    };
-    let from = first.to_string();
-    let tail: Vec<&DayPoint> = r
-        .calendar
-        .iter()
-        .filter(|d| d.day >= from && d.day <= today_name)
-        .collect();
-    let max = tail.iter().map(|d| d.tokens).max().unwrap_or(0) as f32;
-    let gap = if tail.len() > 12 { 2.0 } else { 5.0 };
-    let mut bars = row().w_full().h(62.0).gap(gap).items_end();
-    for d in &tail {
-        let is_today = d.day == today_name;
-        let frac = if max > 0.0 {
-            (d.tokens as f32 / max).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let h = if d.tokens > 0 { 7.0 + frac * 49.0 } else { 4.0 };
-        let bar = if d.tokens == 0 {
-            el().grow(1.0)
-                .min_w(0.0)
-                .h(h)
-                .corners([5.0, 5.0, 2.0, 2.0])
-                .fill(p.track.alpha(0.85))
-        } else if is_today {
-            el().grow(1.0)
-                .min_w(0.0)
-                .h(h)
-                .corners([5.0, 5.0, 2.0, 2.0])
-                .fill(p.primary)
-                .linear_gradient(
-                    PI,
-                    [(0.0, p.primary_hi), (0.5, p.primary), (1.0, p.primary_lo)],
-                )
-                .box_shadow(glow_shadow(p.glow.alpha(0.7), 0.0, 8.0, 0.0))
-        } else {
-            el().grow(1.0)
-                .min_w(0.0)
-                .h(h)
-                .corners([5.0, 5.0, 2.0, 2.0])
-                .fill(p.track)
-                .linear_gradient(
-                    PI,
-                    [(0.0, p.primary.alpha(0.8)), (1.0, p.primary.alpha(0.18))],
-                )
-        };
-        bars = bars.child(bar.help(format!("{} · {} tokens", d.day, fmt_int(d.tokens))));
-    }
-    let mut labels = row().w_full().gap(gap);
-    for (i, d) in tail.iter().enumerate() {
-        let label = if period == Headline::Month {
-            if i == 0 || (i + 1) % 5 == 0 {
-                (i + 1).to_string()
-            } else {
-                String::new()
-            }
-        } else {
-            weekday_short(&d.day)
-        };
-        let is_today = d.day == today_name;
-        labels = labels.child(
-            row().grow(1.0).min_w(0.0).justify_center().child(
-                text(label)
-                    .font(TextStyle::new(9.5, if is_today { 600.0 } else { 500.0 }).tracking(0.3))
-                    .color(if is_today { p.primary_hi } else { p.text_muted })
-                    .single_line(),
-            ),
-        );
-    }
-    let days_total: u64 = tail.iter().map(|d| d.tokens).sum();
-    let mut right = if narrow {
-        col().w_full()
-    } else {
-        col().w(236.0)
-    };
-    right = right
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(friendly_range(&from, &today_name))
-                        .font(st_caption())
-                        .color(p.text_secondary)
-                        .single_line(),
-                )
-                .child(
-                    text(fmt_tokens(days_total))
-                        .font(st_mono(10.5, 500.0))
-                        .color(p.text_secondary)
-                        .single_line(),
-                ),
-        )
-        .child(bars)
-        .child(labels);
-
-    glass(20.0, p.primary, p)
-        .key("stat-today")
-        .w_full()
-        .padding(24.0)
-        .gap(0.0)
-        .radial_gradient(
-            [0.16, 0.3],
-            [640.0, 300.0],
-            [
-                (0.0, p.primary.alpha(0.30)),
-                (0.42, p.primary.alpha(0.09)),
-                (1.0, p.primary.alpha(0.0)),
-            ],
-        )
-        .border_gradient(1.0, p.primary_hi.alpha(0.55), p.border_soft)
-        .box_shadow(glow_shadow(p.glow.alpha(0.42), 10.0, 30.0, -10.0))
-        .child(if narrow {
-            col().w_full().gap(18.0).child(left).child(right)
-        } else {
-            row()
-                .w_full()
-                .items_center()
-                .gap(24.0)
-                .child(left)
-                .child(right)
-        })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn stat_tile(
     key: &'static str,
@@ -2367,7 +2139,17 @@ fn stat_row(r: &Report, p: &Pal, narrow: bool) -> El {
     let t = &r.totals;
     let prev = &r.prev;
     let days = r.days;
-    let hint = format!("vs prev {days}d");
+    let hint = match r.period {
+        Some(Period::Day(0)) => "vs yesterday",
+        Some(Period::Week(0)) => "vs last week",
+        Some(Period::Month(0)) => "vs last month",
+        Some(Period::Year(0)) => "vs last year",
+        Some(Period::Day(_)) => "vs previous day",
+        Some(Period::Week(_)) => "vs previous week",
+        Some(Period::Month(_)) => "vs previous month",
+        Some(Period::Year(_)) => "vs previous year",
+        None => "vs previous period",
+    };
     let (tok_t, tok_c) = delta_chip(delta(t.tokens as f64, prev.tokens as f64), false, p);
     let (cost_t, cost_c) = if t.unpriced_calls > 0 {
         (format!("{} unpriced", fmt_int(t.unpriced_calls)), p.warning)
@@ -2391,7 +2173,7 @@ fn stat_row(r: &Report, p: &Pal, narrow: bool) -> El {
             &fmt_tokens(t.tokens),
             &tok_t,
             tok_c,
-            &hint,
+            hint,
             &ic::TOKENS,
             p.primary,
             p,
@@ -2405,7 +2187,7 @@ fn stat_row(r: &Report, p: &Pal, narrow: bool) -> El {
             if t.unpriced_calls > 0 {
                 "Known costs only"
             } else {
-                &hint
+                hint
             },
             &ic::COST,
             p.violet,
@@ -2417,7 +2199,7 @@ fn stat_row(r: &Report, p: &Pal, narrow: bool) -> El {
             &fmt_int(t.calls),
             &call_t,
             call_c,
-            &hint,
+            hint,
             &ic::CALLS,
             p.cyan,
             p,
@@ -2428,7 +2210,7 @@ fn stat_row(r: &Report, p: &Pal, narrow: bool) -> El {
             &format!("{}", t.active_days),
             &format!("{active_pct}%"),
             p.positive,
-            &format!("of {days} days"),
+            &format!("of {}", day_count(days)),
             &ic::DAYS,
             p.positive,
             p,
@@ -2493,13 +2275,19 @@ fn metric_toggle(cur: Metric, p: &Pal) -> El {
 /// Chart series: daily points for up to ~4 months, weekly buckets for a year so
 /// the chart stays readable instead of squeezing 365 slivers into one card.
 fn chart_points(r: &Report) -> Vec<DayPoint> {
-    if r.days <= 120 || r.daily.is_empty() {
+    if !r.hourly.is_empty() {
+        return r.hourly.clone();
+    }
+    if !matches!(r.period, Some(Period::Year(_))) || r.daily.len() <= 7 {
         return r.daily.clone();
     }
-    let buckets = 53usize;
-    let chunk = r.daily.len().div_ceil(buckets).max(1);
-    r.daily
-        .chunks(chunk)
+    let first = r.daily[0]
+        .day
+        .parse::<NaiveDate>()
+        .map_or(0, |d| d.weekday().num_days_from_monday() as usize);
+    let (head, rest) = r.daily.split_at(7 - first);
+    std::iter::once(head)
+        .chain(rest.chunks(7))
         .map(|days| {
             let mut point = DayPoint {
                 day: days.last().map(|d| d.day.clone()).unwrap_or_default(),
@@ -2517,9 +2305,15 @@ fn chart_points(r: &Report) -> Vec<DayPoint> {
 
 fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
     let metric = s.metric;
-    let today = today_key();
+    let now = Local::now();
+    let today = if r.to_day == today_key() && !r.hourly.is_empty() {
+        now.format("%H:00").to_string()
+    } else {
+        today_key()
+    };
     let points = chart_points(r);
-    let weekly = r.days > 120;
+    let hourly = !r.hourly.is_empty();
+    let weekly = matches!(r.period, Some(Period::Year(_)));
     let vals: Vec<f32> = points
         .iter()
         .map(|d| match metric {
@@ -2564,6 +2358,12 @@ fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
                 .min_w(0.0)
                 .h(184.0)
                 .items_end()
+                .help(format!(
+                    "{} · {} tokens · {}",
+                    points[i].day,
+                    fmt_int(points[i].tokens),
+                    fmt_usd(points[i].cost_micros)
+                ))
                 .child(bar),
         );
     }
@@ -2583,7 +2383,9 @@ fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
         if let Some(d) = points.get(i) {
             let is_today = d.day == today;
             axis = axis.child(
-                text(if r.days > 120 {
+                text(if hourly {
+                    d.day.clone()
+                } else if weekly {
                     NaiveDate::parse_from_str(&d.day, "%Y-%m-%d")
                         .map(|date| date.format("%b %-d").to_string())
                         .unwrap_or_else(|_| d.day.clone())
@@ -2608,12 +2410,20 @@ fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
                 .items_start()
                 .justify_between()
                 .child(card_header(
-                    "Daily usage",
-                    match (weekly, metric) {
-                        (false, Metric::Tokens) => "Tokens processed per day",
-                        (false, Metric::Cost) => "Spend per day in USD",
-                        (true, Metric::Tokens) => "Tokens processed per week",
-                        (true, Metric::Cost) => "Spend per week in USD",
+                    if hourly {
+                        "Hourly usage"
+                    } else if weekly {
+                        "Weekly usage"
+                    } else {
+                        "Daily usage"
+                    },
+                    match (hourly, weekly, metric) {
+                        (true, _, Metric::Tokens) => "Tokens processed per hour",
+                        (true, _, Metric::Cost) => "Spend per hour in USD",
+                        (false, false, Metric::Tokens) => "Tokens processed per day",
+                        (false, false, Metric::Cost) => "Spend per day in USD",
+                        (false, true, Metric::Tokens) => "Tokens processed per week",
+                        (false, true, Metric::Cost) => "Spend per week in USD",
                     },
                     p,
                 ))
@@ -3176,7 +2986,6 @@ fn overview(r: &Report, s: &App, p: &Pal, narrow: bool) -> El {
         .key("tab-overview")
         .w_full()
         .gap(16.0)
-        .child(today_hero(r, s.headline, p, narrow))
         .child(stat_row(r, p, narrow));
     if !r.devices.is_empty() && (s.sync.is_some() || r.facets.devices.len() > 1) {
         page = page.child(devices_strip(r, p));
@@ -3586,21 +3395,16 @@ fn content_el(s: &App, p: &Pal, narrow: bool) -> El {
             Some(err) => placeholder(s, "state-error", "Could not load usage", tail(err, 180), p),
             None => loading::view(s.tab, p, narrow),
         },
-        Some(r)
-            if r.totals.calls == 0
-                && !(s.tab == Tab::Overview && r.calendar.iter().any(|d| d.calls > 0)) =>
-        {
-            placeholder(
-                s,
-                "state-empty",
-                "Nothing recorded yet",
-                format!(
-                    "No usage found between {} and {}. Run an agent, then press Scan now.",
-                    r.from_day, r.to_day
-                ),
-                p,
-            )
-        }
+        Some(r) if r.totals.calls == 0 => placeholder(
+            s,
+            "state-empty",
+            "No usage in this period",
+            format!(
+                "No usage found between {} and {}. Choose another period or press Scan now.",
+                r.from_day, r.to_day
+            ),
+            p,
+        ),
         Some(r) => match s.tab {
             Tab::Overview => overview(r, s, p, narrow),
             Tab::Agents => breakdown_tab(
@@ -3731,6 +3535,25 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .fill(p.bg)
         .child(titlebar_el(s, &p, leading, trailing, narrow))
         .child(hairline(&p))
+        .child(if narrow && !matches!(s.tab, Tab::Sync | Tab::Allowances) {
+            row()
+                .w_full()
+                .px(18.0)
+                .py(7.0)
+                .gap(12.0)
+                .items_center()
+                .justify_between()
+                .fill(p.surface)
+                .child(period_picker(s, &p))
+                .child(
+                    text(period_caption(s))
+                        .font(st_caption())
+                        .color(p.text_secondary)
+                        .single_line(),
+                )
+        } else {
+            el()
+        })
         .child(
             row()
                 .w_full()
@@ -3791,7 +3614,7 @@ fn scene_profile(s: &mut App) {
     s.tab = Tab::Profile;
     s.profile.stats = Some(
         Store::open(&default_db_path())
-            .and_then(|store| store.profile(None))
+            .and_then(|store| store.profile_period(None, s.profile_period()))
             .map(Box::new),
     );
 }
@@ -3822,8 +3645,8 @@ fn scene_devices(s: &mut App) {
 }
 
 fn scene_year(s: &mut App) {
-    s.period = 365;
-    s.report = initial_report(365);
+    s.period = Period::Year(0);
+    s.report = initial_report(s.period);
 }
 
 fn scene_sync(s: &mut App) {
@@ -3871,6 +3694,18 @@ fn main() {
         families: FONT_FAMILIES,
         scenes: &[
             ("overview", scene_overview),
+            ("week", |s| {
+                s.period = Period::Week(0);
+                s.report = initial_report(s.period);
+            }),
+            ("month", |s| {
+                s.period = Period::Month(0);
+                s.report = initial_report(s.period);
+            }),
+            ("yesterday", |s| {
+                s.period = Period::Day(1);
+                s.report = initial_report(s.period);
+            }),
             ("sync-telegram", scene_sync_telegram),
             ("noir", scene_noir),
             ("agents", scene_agents),
@@ -4050,11 +3885,12 @@ mod tests {
                     cost_micros: 900_000,
                 },
             ],
-            calendar: if calls == 0 {
-                Vec::new()
-            } else {
-                daily.clone()
-            },
+            period: Some(match days {
+                7 => Period::Week(0),
+                365 => Period::Year(0),
+                _ => Period::Month(0),
+            }),
+            hourly: Vec::new(),
             skills: vec![wt_store::report::SkillRow {
                 name: "pdfs".into(),
                 calls: 4,
@@ -4083,9 +3919,8 @@ mod tests {
         let (msg_tx, msg_rx) = mpsc::channel();
         let app = App {
             tab: Tab::Overview,
-            period: report.days,
+            period: report.period.unwrap(),
             metric: Metric::Tokens,
-            headline: Headline::Today,
             skill_sort: skills::Sort::Calls,
             filter_device: None,
             filter_agent: None,
@@ -4143,7 +3978,7 @@ mod tests {
         for key in [
             "nav-overview",
             "sidebar-toggle",
-            "period-365",
+            "period-year",
             "filter-bar",
             "filter-device-all",
             "filter-device-dev-mac",
@@ -4151,7 +3986,6 @@ mod tests {
             "filter-agent-codex",
             "devices-strip",
             "device-card-dev-mac",
-            "stat-today",
             "stat-tokens",
             "stat-cost",
             "chart-daily",
@@ -4251,12 +4085,20 @@ mod tests {
     fn profile_preview_captures_only_the_share_card() {
         let (mut app, jobs, msgs) = test_app(fixture(30, 7152));
         app.select_tab(Tab::Profile);
-        assert!(matches!(jobs.try_recv(), Ok(Job::Profile(None))));
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::Profile(None, Some(Period::Month(0))))
+        ));
         let stats = wt_store::report::ProfileStats {
             daily: fixture(365, 9000).daily.into_iter().rev().collect(),
             ..Default::default()
         };
-        msgs.send(Msg::Profile(None, Ok(Box::new(stats)))).unwrap();
+        msgs.send(Msg::Profile(
+            None,
+            Some(Period::Month(0)),
+            Ok(Box::new(stats)),
+        ))
+        .unwrap();
         app.drain();
         let mut rt = Runtime::new(app, view, (900.0, 680.0), env());
         rt.frame(0.0);
@@ -4292,8 +4134,15 @@ mod tests {
             .device_id
             .clone();
         rt.click(&format!("profile-device-{id}"));
-        assert!(matches!(jobs.try_recv(), Ok(Job::Profile(Some(device))) if device == id));
-        msgs.send(Msg::Profile(None, Ok(Box::default()))).unwrap();
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::Profile(Some(device), Some(Period::Month(0)))) if device == id)
+        );
+        msgs.send(Msg::Profile(
+            None,
+            Some(Period::Month(0)),
+            Ok(Box::default()),
+        ))
+        .unwrap();
         rt.state.drain();
         assert!(rt.state.profile.loading_since.is_some());
         rt.state.profile.loading_since = None;
@@ -4303,14 +4152,26 @@ mod tests {
         assert!(rt.find("state-loading").is_some());
         assert!(rt.find("profile-preview").is_none());
         rt.click("profile-all");
-        assert!(matches!(jobs.try_recv(), Ok(Job::Profile(None))));
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::Profile(None, Some(Period::Month(0))))
+        ));
         assert!(rt.state.profile.loading_since.is_none());
         assert!(rt.state.profile.stats.is_some());
-        msgs.send(Msg::Profile(Some(id), Ok(Box::default())))
-            .unwrap();
+        msgs.send(Msg::Profile(
+            Some(id),
+            Some(Period::Month(0)),
+            Ok(Box::default()),
+        ))
+        .unwrap();
         rt.state.drain();
         assert!(matches!(&rt.state.profile.stats, Some(Ok(stats)) if !stats.daily.is_empty()));
-        msgs.send(Msg::Profile(None, Ok(Box::default()))).unwrap();
+        msgs.send(Msg::Profile(
+            None,
+            Some(Period::Month(0)),
+            Ok(Box::default()),
+        ))
+        .unwrap();
         rt.state.drain();
         rt.invalidate();
         rt.frame(0.016);
@@ -4386,12 +4247,12 @@ mod tests {
         let (app, jobs, msgs) = test_app(fixture(30, 7152));
         let mut rt = Runtime::new(app, view, (1280.0, 860.0), env());
         rt.frame(0.0);
-        rt.click("period-7");
-        assert_eq!(rt.state.period, 7);
+        rt.click("period-week");
+        assert_eq!(rt.state.period, Period::Week(0));
         assert!(rt.state.loading);
         match jobs.try_recv() {
-            Ok(Job::Load { query }) if query.days == 7 => {}
-            _ => panic!("expected a Load job for 7 days"),
+            Ok(Job::Load { query }) if query.period == Some(Period::Week(0)) => {}
+            _ => panic!("expected a Load job for this week"),
         }
         rt.frame(0.016);
         assert!(rt.state.report_current().is_none());
@@ -4413,8 +4274,8 @@ mod tests {
         rt.click("scan-now");
         assert!(rt.state.scanning);
         match jobs.try_recv() {
-            Ok(Job::Scan { query, full }) if query.days == 30 && !full => {}
-            _ => panic!("expected an incremental 30-day scan"),
+            Ok(Job::Scan { query, full }) if query.period == Some(Period::Month(0)) && !full => {}
+            _ => panic!("expected an incremental month scan"),
         }
         rt.frame(0.016);
         msgs.send(Msg::Scanned(ScanInfo {
@@ -4450,29 +4311,34 @@ mod tests {
     }
 
     #[test]
-    fn today_hero_reads_todays_bucket() {
-        let r = fixture(30, 10);
-        let (today, yday) = Headline::Today.totals(&r, Local::now().date_naive());
-        assert_eq!(today.tokens, 12_000_000);
-        assert_eq!(today.cost_micros, 1_200_000);
-        assert_eq!(yday, 13_500_000);
-    }
-
-    #[test]
-    fn calendar_headline_uses_local_week_and_month_boundaries() {
-        let end = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-        assert_eq!(Headline::Week.range(end).0.to_string(), "2025-12-29");
-        assert_eq!(Headline::Month.range(end).1.to_string(), "2025-12-01");
-        let (app, jobs, _) = test_app(fixture(7, 600));
+    fn period_arrows_step_through_history_and_reject_stale_replies() {
+        let (app, jobs, msgs) = test_app(fixture(30, 7152));
         let mut rt = Runtime::new(app, view, (900.0, 680.0), env());
         rt.frame(0.0);
-        rt.click("headline-week");
-        assert!(rt.state.headline == Headline::Week);
+        rt.click("period-prev");
+        assert_eq!(rt.state.period, Period::Month(1));
         rt.frame(0.016);
-        rt.click("headline-month");
-        assert!(rt.state.headline == Headline::Month);
-        assert_eq!(rt.state.period, 7);
-        assert!(jobs.try_recv().is_err());
+        rt.click("period-prev");
+        assert_eq!(rt.state.period, Period::Month(2));
+        assert!(
+            matches!(jobs.try_recv(), Ok(Job::Load { query }) if query.period == Some(Period::Month(1)))
+        );
+        let mut stale = fixture(30, 123);
+        stale.period = Some(Period::Month(1));
+        msgs.send(Msg::Loaded(Box::new(stale))).unwrap();
+        rt.state.drain();
+        assert!(rt.state.report_current().is_none());
+        rt.frame(0.032);
+        rt.click("period-next");
+        assert_eq!(rt.state.period, Period::Month(1));
+        rt.frame(0.048);
+        rt.click("period-month");
+        assert_eq!(rt.state.period, Period::Month(0));
+        rt.frame(0.064);
+        rt.click("period-day");
+        rt.frame(0.08);
+        rt.click("period-prev");
+        assert_eq!(rt.state.period, Period::Day(1));
     }
 
     #[test]
@@ -4529,17 +4395,15 @@ mod tests {
     }
 
     #[test]
-    fn year_period_requests_365_days() {
+    fn year_period_requests_calendar_year() {
         let (app, jobs, msgs) = test_app(fixture(30, 7152));
         let mut rt = Runtime::new(app, view, (1280.0, 860.0), env());
         rt.frame(0.0);
-        assert_eq!(period_label(365), "1y");
-        assert_eq!(period_label(90), "90d");
-        rt.click("period-365");
-        assert_eq!(rt.state.period, 365);
+        rt.click("period-year");
+        assert_eq!(rt.state.period, Period::Year(0));
         match jobs.try_recv() {
-            Ok(Job::Load { query }) if query.days == 365 => {}
-            _ => panic!("expected a Load job for 365 days"),
+            Ok(Job::Load { query }) if query.period == Some(Period::Year(0)) => {}
+            _ => panic!("expected a Load job for this year"),
         }
         msgs.send(Msg::Loaded(Box::new(fixture(365, 9000))))
             .unwrap();
@@ -4605,13 +4469,13 @@ mod tests {
     #[test]
     fn revisiting_a_loaded_range_uses_its_snapshot_immediately() {
         let (mut app, _jobs, msgs) = test_app(fixture(30, 7152));
-        app.set_period(7);
+        app.set_period(Period::Week(0));
         msgs.send(Msg::Loaded(Box::new(fixture(7, 600)))).unwrap();
         app.drain();
-        app.set_period(30);
+        app.set_period(Period::Month(0));
         assert_eq!(app.report_current().unwrap().totals.calls, 7152);
         assert!(app.loading_since.is_none());
-        app.set_period(7);
+        app.set_period(Period::Week(0));
         assert_eq!(app.report_current().unwrap().totals.calls, 600);
         msgs.send(Msg::Scanned(ScanInfo {
             inserted: 1,
@@ -4619,7 +4483,7 @@ mod tests {
         }))
         .unwrap();
         app.drain();
-        app.set_period(30);
+        app.set_period(Period::Month(0));
         assert!(app.report_current().is_none());
         assert!(app.loading_since.is_some());
     }
@@ -4891,6 +4755,7 @@ mod tests {
     fn year_chart_buckets_days_into_weeks() {
         let mut r = fixture(30, 10);
         r.days = 365;
+        r.period = Some(Period::Year(0));
         let today = Local::now();
         r.daily = (0..365)
             .rev()

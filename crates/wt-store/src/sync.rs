@@ -2754,6 +2754,7 @@ mod tests {
         let only_b = a
             .report_query(&Query {
                 days: 30,
+                period: None,
                 device: Some(b.device_id().to_string()),
                 agent: None,
             })
@@ -2762,6 +2763,7 @@ mod tests {
         let only_codex = a
             .report_query(&Query {
                 days: 30,
+                period: None,
                 device: None,
                 agent: Some("codex".to_string()),
             })

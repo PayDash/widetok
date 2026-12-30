@@ -22,31 +22,26 @@ pub(super) fn block(p: &Pal, width: f32, height: f32) -> El {
         .fill(p.border_hi.alpha(0.8))
 }
 
-fn hero(p: &Pal, tab: Tab, narrow: bool) -> El {
+fn hero(p: &Pal, tab: Tab) -> El {
     let profile = tab == Tab::Profile;
-    let overview = tab == Tab::Overview;
-    let mut title = row().w_full().items_center().gap(16.0);
-    if !overview {
-        let size = if profile { 82.0 } else { 44.0 };
-        title = title.child(block(p, size, size).radius(if profile { 41.0 } else { 12.0 }));
-    }
+    let size = if profile { 82.0 } else { 44.0 };
+    let title = row()
+        .w_full()
+        .items_center()
+        .gap(16.0)
+        .child(block(p, size, size).radius(if profile { 41.0 } else { 12.0 }));
     let left = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(9.0)
         .child(block(p, 120.0, 12.0))
-        .child(block(p, 168.0, if overview { 42.0 } else { 24.0 }));
+        .child(block(p, 168.0, 24.0));
     let right = col()
         .gap(9.0)
         .items_end()
         .child(block(p, 108.0, 12.0))
         .child(block(p, 140.0, if profile { 42.0 } else { 24.0 }));
-    let mut panel = card("loading-hero", p.primary, p);
-    if overview && narrow {
-        panel = panel.child(left).child(right);
-    } else {
-        panel = panel.child(title.child(left).child(right));
-    }
+    let mut panel = card("loading-hero", p.primary, p).child(title.child(left).child(right));
     if profile {
         panel = panel.gap(20.0).child(tiles(p, 4, true));
     }
@@ -142,13 +137,14 @@ pub(super) fn view(tab: Tab, p: &Pal, narrow: bool) -> El {
             .child(block(p, 0.0, 40.0).w_full())
             .child(table(p, true));
     }
-    page = page.child(hero(p, tab, narrow));
     if tab == Tab::Overview {
         page = if narrow {
             page.child(tiles(p, 2, false)).child(tiles(p, 2, false))
         } else {
             page.child(tiles(p, 4, false))
         };
+    } else {
+        page = page.child(hero(p, tab));
     }
     if matches!(tab, Tab::Overview | Tab::Profile) {
         page.child(chart(p, tab == Tab::Profile))

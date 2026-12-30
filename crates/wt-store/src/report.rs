@@ -2,7 +2,7 @@
 //! is bounded: fixed periods, top-N lists, recent sessions.
 
 use crate::Store;
-use chrono::{Days, Local, NaiveDate, TimeZone};
+use chrono::{Datelike, Days, Local, Months, NaiveDate, TimeZone};
 use rusqlite::types::Value;
 use rusqlite::{Row as SqlRow, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -100,12 +100,106 @@ pub struct Filter {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Query {
+    #[serde(default)]
+    pub period: Option<Period>,
     pub days: u32,
     pub device: Option<String>,
     pub agent: Option<String>,
 }
 
+/// Calendar windows are relative to the viewer's local date. Zero is the current window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Period {
+    Day(u16),
+    Week(u16),
+    Month(u16),
+    Year(u16),
+}
+
+impl Period {
+    pub fn offset(self) -> u16 {
+        match self {
+            Self::Day(n) | Self::Week(n) | Self::Month(n) | Self::Year(n) => n,
+        }
+    }
+
+    pub fn with_offset(self, n: u16) -> Self {
+        match self {
+            Self::Day(_) => Self::Day(n),
+            Self::Week(_) => Self::Week(n),
+            Self::Month(_) => Self::Month(n),
+            Self::Year(_) => Self::Year(n),
+        }
+    }
+
+    fn start(self, today: NaiveDate, back: u32) -> NaiveDate {
+        match self {
+            Self::Day(_) => today - Days::new(back.into()),
+            Self::Week(_) => {
+                today - Days::new(u64::from(back * 7 + today.weekday().num_days_from_monday()))
+            }
+            Self::Month(_) => today.with_day(1).unwrap() - Months::new(back),
+            Self::Year(_) => NaiveDate::from_ymd_opt(today.year() - back as i32, 1, 1).unwrap(),
+        }
+    }
+
+    pub fn dates(self, today: NaiveDate) -> (NaiveDate, NaiveDate) {
+        let back = u32::from(self.offset());
+        let first = self.start(today, back);
+        let last = if back == 0 {
+            today
+        } else {
+            self.start(today, back - 1) - Days::new(1)
+        };
+        (first, last)
+    }
+}
+
+struct Window {
+    first: NaiveDate,
+    last: NaiveDate,
+    days: u32,
+    from_ms: i64,
+    to_ms: i64,
+    prev_from: i64,
+}
+
 impl Query {
+    pub fn calendar(period: Period) -> Self {
+        Self {
+            period: Some(period),
+            ..Self::default()
+        }
+    }
+
+    fn window(&self, now: chrono::DateTime<Local>) -> Result<Window, String> {
+        let today = now.date_naive();
+        let (first, last, previous) = if let Some(period) = self.period {
+            let (first, last) = period.dates(today);
+            (
+                first,
+                last,
+                period.start(today, u32::from(period.offset()) + 1),
+            )
+        } else {
+            let days = self.days.clamp(1, 3650);
+            let first = today - Days::new(u64::from(days - 1));
+            (first, today, first - Days::new(days.into()))
+        };
+        Ok(Window {
+            first,
+            last,
+            days: (last - first).num_days() as u32 + 1,
+            from_ms: start_of_day(first)?,
+            to_ms: if last == today {
+                now.timestamp_millis() + 1
+            } else {
+                start_of_day(last + Days::new(1))?
+            },
+            prev_from: start_of_day(previous)?,
+        })
+    }
+
     pub fn days(days: u32) -> Self {
         Query {
             days,
@@ -160,7 +254,9 @@ pub struct Report {
     #[serde(default)]
     pub skills: Vec<SkillRow>,
     #[serde(skip)]
-    pub calendar: Vec<DayPoint>,
+    pub period: Option<Period>,
+    #[serde(skip)]
+    pub hourly: Vec<DayPoint>,
     pub daily: Vec<DayPoint>,
     pub sessions: Vec<SessionRow>,
     #[serde(default)]
@@ -171,7 +267,8 @@ pub struct Report {
 impl Report {
     /// True when this snapshot answers `query` (used to drop stale worker replies).
     pub fn matches(&self, query: &Query) -> bool {
-        self.days == query.days
+        self.period == query.period
+            && (query.period.is_some() || self.days == query.days)
             && self.filter.device == query.device
             && self.filter.agent == query.agent
     }
@@ -344,6 +441,7 @@ pub struct ProfileStats {
     pub current: u32,
     pub span_ms: u64,
     pub daily: Vec<DayPoint>,
+    pub hourly: Vec<DayPoint>,
     pub agents: Vec<Row>,
     pub models: Vec<Row>,
     pub projects: Vec<Row>,
@@ -398,48 +496,46 @@ impl Store {
     /// Filtered report: optional device id and/or agent, applied to every panel
     /// and to the previous-window comparison.
     pub fn report_query(&self, query: &Query) -> Result<Report, String> {
-        let days = query.days.clamp(1, 3650);
         let filter = Filter {
             device: query.device.clone(),
             agent: query.agent.clone(),
         };
         let now = Local::now();
-        let today = now.date_naive();
-        let now = now.timestamp_millis();
-        let first = today - Days::new(u64::from(days - 1));
-        let from_ms = start_of_day(first)?;
-        let prev_from = start_of_day(first - Days::new(u64::from(days)))?;
+        let Window {
+            first,
+            last,
+            days,
+            from_ms,
+            to_ms,
+            prev_from,
+        } = query.window(now)?;
         // Keep all panels on one SQLite snapshot even during a concurrent scan.
         let snapshot = self
             .conn()
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
         let result = (|| -> Result<Report, String> {
-            create_scope(self, &filter, from_ms, now + 1)?;
+            create_scope(self, &filter, from_ms, to_ms)?;
             let t = totals_scope(self)?;
             let prev = totals_range(self, &filter, prev_from, from_ms)?;
             let [agents, models, projects] = self.rankings(t.tokens)?;
             let devices = self.devices_breakdown(t.tokens)?;
             let tools = self.top_tools(12)?;
             let skills = self.skills_scope()?;
-            // The headline needs a complete current and previous month, even on a 7-day report.
-            let history = days.max(62);
-            let start = today - Days::new(u64::from(history - 1));
-            let mut calendar = if history == days {
-                calendar_days(start, history, self.active_days_scope()?)
+            let daily = calendar_days(first, days, self.active_days_scope()?);
+            let hourly = if matches!(query.period, Some(Period::Day(_))) {
+                self.hourly()?
             } else {
-                self.daily(start, history, &filter, start_of_day(start)?, now + 1)?
+                Vec::new()
             };
-            let daily = calendar[calendar.len() - days as usize..].to_vec();
-            calendar.drain(..calendar.len() - 62);
-            let sessions = self.session_rows(from_ms, now + 1, "", 0, false)?;
-            let facets = self.facets(from_ms, now + 1)?;
+            let sessions = self.session_rows(from_ms, to_ms, "", 0, false)?;
+            let facets = self.facets(from_ms, to_ms)?;
             snapshot.commit().map_err(|e| e.to_string())?;
             Ok(Report {
-                generated_at_ms: now,
+                generated_at_ms: now.timestamp_millis(),
                 days,
                 from_day: first.to_string(),
-                to_day: today.to_string(),
+                to_day: last.to_string(),
                 filter: filter.clone(),
                 totals: t,
                 prev,
@@ -449,7 +545,8 @@ impl Store {
                 devices,
                 tools,
                 skills,
-                calendar,
+                period: query.period,
+                hourly,
                 daily,
                 session_count: sessions.total,
                 sessions: sessions.rows,
@@ -571,38 +668,26 @@ impl Store {
         })
     }
 
-    fn daily(
-        &self,
-        first: NaiveDate,
-        days: u32,
-        filter: &Filter,
-        from_ms: i64,
-        to_ms: i64,
-    ) -> Result<Vec<DayPoint>, String> {
-        let rows = self.active_days(filter, from_ms, to_ms)?;
-        Ok(calendar_days(first, days, rows))
-    }
-
-    fn active_days(
-        &self,
-        filter: &Filter,
-        from_ms: i64,
-        to_ms: i64,
-    ) -> Result<Vec<DayPoint>, String> {
-        let mut values = Vec::new();
-        let cte = usage_cte(filter, from_ms, to_ms, &mut values);
+    fn hourly(&self) -> Result<Vec<DayPoint>, String> {
         let sql = format!(
-            "{cte} SELECT {LOCAL_DAY}, SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*)
-             FROM u GROUP BY 1 ORDER BY 1"
+            "SELECT CAST(strftime('%H', ts_ms / 1000.0, 'unixepoch', 'localtime') AS INTEGER),
+            SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*) FROM wt_scope GROUP BY 1"
         );
-        query_rows(self, &sql, &values, |r| {
-            Ok(DayPoint {
-                day: r.get(0)?,
-                tokens: r.get(1)?,
-                cost_micros: r.get(2)?,
-                calls: r.get(3)?,
+        let mut points: Vec<_> = (0..24)
+            .map(|hour| DayPoint {
+                day: format!("{hour:02}:00"),
+                ..Default::default()
             })
-        })
+            .collect();
+        for (hour, tokens, cost_micros, calls) in query_rows(self, &sql, &[], |r| {
+            Ok((r.get::<_, usize>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })? {
+            let point = &mut points[hour];
+            point.tokens = tokens;
+            point.cost_micros = cost_micros;
+            point.calls = calls;
+        }
+        Ok(points)
     }
 
     fn active_days_scope(&self) -> Result<Vec<DayPoint>, String> {
@@ -632,9 +717,26 @@ impl Store {
     }
 
     pub fn profile(&self, device: Option<String>) -> Result<ProfileStats, String> {
+        self.profile_period(device, None)
+    }
+
+    pub fn profile_period(
+        &self,
+        device: Option<String>,
+        period: Option<Period>,
+    ) -> Result<ProfileStats, String> {
         let now = Local::now();
-        let today = now.date_naive();
-        let end = now.timestamp_millis() + 1;
+        let window = Query {
+            period,
+            days: 365,
+            ..Query::default()
+        }
+        .window(now)?;
+        let from_ms = if period.is_some() {
+            window.from_ms
+        } else {
+            i64::MIN
+        };
         let filter = Filter {
             device,
             agent: None,
@@ -644,13 +746,13 @@ impl Store {
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
         let result = (|| -> Result<ProfileStats, String> {
-            create_scope(self, &filter, i64::MIN, end)?;
+            create_scope(self, &filter, from_ms, window.to_ms)?;
             let totals = totals_scope(self)?;
             let [agents, models, projects] = self.rankings(totals.tokens)?;
             let active = self.active_days_scope()?;
-            let (longest, current) = streaks(&active, today)?;
+            let (longest, current) = streaks(&active, window.last)?;
             let peak = active.iter().map(|d| d.tokens).max().unwrap_or_default();
-            let daily = calendar_days(today - Days::new(364), 365, active);
+            let daily = calendar_days(window.first, window.days, active);
             let span = self
                 .conn()
                 .query_row(
@@ -687,6 +789,11 @@ impl Store {
                 .take(5)
                 .map(|r| (r.name, r.calls))
                 .collect();
+            let hourly = if matches!(period, Some(Period::Day(_))) {
+                self.hourly()?
+            } else {
+                Vec::new()
+            };
             snapshot.commit().map_err(|e| e.to_string())?;
             Ok(ProfileStats {
                 totals,
@@ -694,6 +801,7 @@ impl Store {
                 longest,
                 current,
                 span_ms: span,
+                hourly,
                 daily,
                 agents,
                 models,
@@ -713,15 +821,11 @@ impl Store {
         search: &str,
         page: usize,
     ) -> Result<SessionPage, String> {
-        let now = Local::now();
-        let days = query.days.clamp(1, 3650);
-        let first = now.date_naive() - Days::new(u64::from(days - 1));
+        let Window { from_ms, to_ms, .. } = query.window(Local::now())?;
         let filter = Filter {
             device: query.device.clone(),
             agent: query.agent.clone(),
         };
-        let from_ms = start_of_day(first)?;
-        let to_ms = now.timestamp_millis() + 1;
         let snapshot = self
             .conn()
             .unchecked_transaction()
@@ -927,7 +1031,7 @@ mod tests {
     }
 
     #[test]
-    fn skill_totals_count_each_turn_once_and_calendar_ignores_the_short_window() {
+    fn skill_totals_count_each_turn_once_in_the_selected_window() {
         let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
         let day = Local::now().date_naive();
         let mut a = rec("a", "codex", "project", "model", start_of_day(day).unwrap());
@@ -949,8 +1053,7 @@ mod tests {
             .unwrap();
         let report = store.report(7).unwrap();
         assert_eq!(report.daily.len(), 7);
-        assert_eq!(report.calendar.len(), 62);
-        assert_eq!(report.calendar.iter().map(|d| d.calls).sum::<u64>(), 2);
+        assert_eq!(report.daily.iter().map(|d| d.calls).sum::<u64>(), 1);
         assert_eq!(report.skills[0].name, "docs");
         assert_eq!(
             (
@@ -1005,6 +1108,62 @@ mod tests {
             ),
             (1, 1, 0, 0)
         );
+    }
+
+    #[test]
+    fn calendar_periods_cross_years_and_include_leap_day() {
+        let date = |year, month, day| NaiveDate::from_ymd_opt(year, month, day).unwrap();
+        let today = date(2024, 3, 1);
+        assert_eq!(Period::Week(0).dates(today), (date(2024, 2, 26), today));
+        assert_eq!(
+            Period::Month(1).dates(today),
+            (date(2024, 2, 1), date(2024, 2, 29))
+        );
+        assert_eq!(
+            Period::Year(1).dates(today),
+            (date(2023, 1, 1), date(2023, 12, 31))
+        );
+        assert_eq!(
+            Period::Week(1).dates(date(2026, 1, 5)),
+            (date(2025, 12, 29), date(2026, 1, 4))
+        );
+    }
+
+    #[test]
+    fn historical_day_scopes_totals_hours_sessions_and_profile() {
+        let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let today = Local::now().date_naive();
+        let start = start_of_day(today - Days::new(1)).unwrap();
+        let records = [
+            rec("before", "codex", "demo", "model", start - 1),
+            rec("during", "codex", "demo", "model", start),
+            rec(
+                "after",
+                "codex",
+                "demo",
+                "model",
+                start_of_day(today).unwrap(),
+            ),
+        ];
+        store
+            .apply_records("codex", &records, &Pricing::bundled())
+            .unwrap();
+        let query = Query::calendar(Period::Day(1));
+        let report = store.report_query(&query).unwrap();
+        assert_eq!(report.prev.calls, 1);
+        assert_eq!(report.totals.calls, 1);
+        assert_eq!(report.hourly.len(), 24);
+        assert_eq!(
+            report.hourly.iter().map(|d| d.tokens).sum::<u64>(),
+            report.totals.tokens
+        );
+        assert_eq!(
+            store.sessions_page(&query, "", 0).unwrap().rows[0].session_id,
+            "ses-during"
+        );
+        let profile = store.profile_period(None, query.period).unwrap();
+        assert_eq!(profile.daily.len(), 1);
+        assert_eq!(profile.totals.tokens, report.totals.tokens);
     }
 
     #[test]
