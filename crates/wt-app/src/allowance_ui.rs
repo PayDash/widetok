@@ -137,7 +137,7 @@ pub(super) fn view(s: &App, p: &Pal) -> El {
         account = account.child(card_header("ChatGPT and Codex", "Use Codex with your ChatGPT account to see its reported limits here. Check Settings → Usage in ChatGPT for current limits.", p));
     }
     let mut counters = card("manual-allowances", p.violet, p)
-        .child(card_header("Monthly counters", "Active agents appear automatically. Calendar totals include cached tokens across devices. Set a renewal day and optional limit to track a different cycle.",p));
+        .child(card_header("Monthly counters", "Active harnesses appear automatically. Calendar totals include cached tokens across devices. Set a renewal day and optional limit to track a different cycle.",p));
     for counter in &s.allowances.counters {
         let remaining = counter
             .plan

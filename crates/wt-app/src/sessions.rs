@@ -8,7 +8,7 @@ pub(super) fn view(r: &Report, s: &App, p: &Pal) -> El {
     let search = sync_ui::sync_field(
         "session-search",
         "Search sessions",
-        "Search by project, model, agent, device or session ID",
+        "Search by project, model, harness, device or session ID",
         &s.session_search,
         p,
         |s| &mut s.session_search,
@@ -48,7 +48,7 @@ pub(super) fn view(r: &Report, s: &App, p: &Pal) -> El {
             .gap(10.0)
             .items_center()
             .px(6.0)
-            .child(th("AGENT", Some(120.0), false, false, p))
+            .child(th("HARNESS", Some(120.0), false, false, p))
             .child(th("PROJECT", None, true, false, p))
             .child(th("MODEL", Some(145.0), false, false, p))
             .child(th("WHEN", Some(118.0), false, false, p))

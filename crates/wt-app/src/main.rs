@@ -112,7 +112,7 @@ impl Tab {
         match self {
             Tab::Overview => "Overview",
             Tab::Profile => "Profile",
-            Tab::Agents => "Agents",
+            Tab::Agents => "Agent harnesses",
             Tab::Models => "Models",
             Tab::Projects => "Projects",
             Tab::Devices => "Devices",
@@ -1795,7 +1795,7 @@ fn filter_bar_el(s: &App, p: &Pal) -> El {
         .grow(1.0)
         .min_w(0.0)
         .child(
-            text("AGENT")
+            text("HARNESS")
                 .font(label_style())
                 .color(p.text_muted)
                 .single_line()
@@ -1803,7 +1803,7 @@ fn filter_bar_el(s: &App, p: &Pal) -> El {
         )
         .child(filter_chip(
             "filter-agent-all".to_string(),
-            "All agents".to_string(),
+            "All harnesses".to_string(),
             s.filter_agent.is_none(),
             p.violet,
             |s, _| s.set_filter_agent(None),
@@ -2530,9 +2530,9 @@ fn agent_split_card(r: &Report, s: &App, p: &Pal) -> El {
         .grow(1.0)
         .min_w(296.0)
         .gap(13.0)
-        .child(card_header("By agent", "Share of processed tokens", p));
+        .child(card_header("By harness", "Share of processed tokens", p));
     if r.agents.is_empty() {
-        return c.child(empty_note("No agent activity in this period.", p));
+        return c.child(empty_note("No harness activity in this period.", p));
     }
     let mut list = col().key("chart-agents").w_full().gap(13.0);
     for e in entries_agents(r, p).iter().take(7) {
@@ -3495,10 +3495,10 @@ fn content_el(s: &App, p: &Pal, narrow: bool) -> El {
             Tab::Agents => breakdown_tab(
                 "tab-agents",
                 "tab-chart-agents",
-                "Agents",
-                "Which coding agent consumes the most",
-                "Tokens by agent",
-                "Processed tokens per agent",
+                Tab::Agents.title(),
+                "Usage across your coding apps",
+                "Tokens by harness",
+                "Share of processed tokens",
                 &ic::AGENTS,
                 p.violet,
                 &entries_agents(r, p),

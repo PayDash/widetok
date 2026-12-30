@@ -1,8 +1,8 @@
 # Widetok
 
-Widetok tracks AI token usage and estimated costs across your Mac and Windows computers. It reads local agent logs and stores your history in SQLite. Use the Rust desktop dashboard or CLI to see which models, projects and skills account for your usage.
+Widetok tracks AI token usage and estimated costs across your Mac and Windows computers. It reads local logs from agent harnesses like Codex, Claude Code and OpenCode and stores your history in SQLite. Use the Rust desktop dashboard or CLI to see which models, projects and skills account for your usage.
 
-[Run locally](#run) · [Dashboard](#dashboard) · [Profile](#profile) · [Subscription allowances](#subscription-allowances) · [Telegram setup](#telegram-setup) · [Supported agents](#agents-and-attribution)
+[Run locally](#run) · [Dashboard](#dashboard) · [Profile](#profile) · [Subscription allowances](#subscription-allowances) · [Telegram setup](#telegram-setup) · [Supported harnesses](#agent-harnesses-and-attribution)
 
 ![Widetok Overview showing hourly token usage, estimated costs and a Mac and Windows PC side by side](docs/dashboard/overview.webp)
 
@@ -17,7 +17,7 @@ Select a screenshot to view it at full size.
 | --- | --- | --- |
 | Overview | [![Overview in Widetok](docs/dashboard/overview.webp)](docs/dashboard/overview.webp) | [![Overview in Noir](docs/dashboard/noir-overview.webp)](docs/dashboard/noir-overview.webp) |
 | Profile | [![Profile in Widetok](docs/dashboard/profile.webp)](docs/dashboard/profile.webp) | [![Profile in Noir](docs/dashboard/noir-profile.webp)](docs/dashboard/noir-profile.webp) |
-| Agents | [![Agents in Widetok](docs/dashboard/agents.webp)](docs/dashboard/agents.webp) | [![Agents in Noir](docs/dashboard/noir-agents.webp)](docs/dashboard/noir-agents.webp) |
+| Agent harnesses | [![Agent harnesses in Widetok](docs/dashboard/agents.webp)](docs/dashboard/agents.webp) | [![Agent harnesses in Noir](docs/dashboard/noir-agents.webp)](docs/dashboard/noir-agents.webp) |
 | Models | [![Models in Widetok](docs/dashboard/models.webp)](docs/dashboard/models.webp) | [![Models in Noir](docs/dashboard/noir-models.webp)](docs/dashboard/noir-models.webp) |
 | Projects | [![Projects in Widetok](docs/dashboard/projects.webp)](docs/dashboard/projects.webp) | [![Projects in Noir](docs/dashboard/noir-projects.webp)](docs/dashboard/noir-projects.webp) |
 | Devices | [![Devices in Widetok](docs/dashboard/devices.webp)](docs/dashboard/devices.webp) | [![Devices in Noir](docs/dashboard/noir-devices.webp)](docs/dashboard/noir-devices.webp) |
@@ -34,8 +34,8 @@ Select a screenshot to view it at full size.
 Use Rust stable (1.99 or newer). On macOS, run the commands below in Terminal from the repository root.
 
 ```sh
-cargo run -p wt-cli -- scan            # ingest agent logs into the local store (incremental)
-cargo run -p wt-cli -- overview        # totals, agents, models, projects, tools, sessions
+cargo run -p wt-cli -- scan            # ingest harness logs into the local store (incremental)
+cargo run -p wt-cli -- overview        # totals, harnesses, models, projects, tools, sessions
 cargo run -p wt-cli -- pricing update  # refresh prices from LiteLLM and reprice stored rows
 cargo run -p wt-app                    # desktop dashboard
 ```
@@ -60,11 +60,11 @@ Data lives in `%APPDATA%\Widetok` (Windows), `~/Library/Application Support/Wide
 Choose **Today**, **This week**, **This month** or **This year** to filter every usage tab. The left arrow goes back one period, the right arrow moves forward and clicking the selected period returns to the current one. Older periods show their date, week, month or year. Weeks start on Monday. Dates use your computer's local time. The CLI still accepts trailing windows through `--days`.
 
 - **Overview** – compare usage with the preceding calendar period. The chart groups a day by hour, weeks and months by day, and a year by week. The cost tile flags calls with missing prices. **Cache hit rate** is the percentage of input tokens read from cache. The badge shows the change in percentage points from the preceding period. Hover for the exact counts.
-- **Agents / Models / Projects / Tools / Sessions** – see ranked breakdowns and recent sessions for the selected period. Filter by device and agent.
-- **Devices** – every known computer, including ones with no recorded activity in the period, with its name and operating system. Device and agent filters on other tabs do not narrow this comparison.
+- **Agent harnesses / Models / Projects / Tools / Sessions** – see ranked breakdowns and recent sessions for the selected period. Filter by device and harness.
+- **Devices** – every known computer, including ones with no recorded activity in the period, with its name and operating system. Device and harness filters on other tabs do not narrow this comparison.
 - **Themes** – Widetok (blue on navy) and Noir (black / white / gray with low-contrast blue, red and green accents). The choice is remembered in `<data dir>/theme`.
 - **Live data** – a worker scans changed logs at startup and every 60 seconds while the desktop is open. The title bar shows the last successful scan. Use **Scan now** for an immediate refresh. Set `WIDETOK_NO_AUTOSCAN=1` to disable automatic scans. Each scan checks file size and modification time, including SQLite WAL files. A changed file is parsed again and duplicate usage IDs are ignored.
-- **Sessions** – Overview shows the latest six sessions. Open Sessions for pages of 14, search by project, model, agent, device or session ID, and select a row to see token counts, calls, and costs by model. The search matches any turn and keeps the entire session within the selected date range. The CLI report retains the latest 14 rows and includes the total session count.
+- **Sessions** – Overview shows the latest six sessions. Open Sessions for pages of 14, search by project, model, harness, device or session ID, and select a row to see token counts, calls, and costs by model. The search matches any turn and keeps the entire session within the selected date range. The CLI report retains the latest 14 rows and includes the total session count.
 
 ### Skills
 
@@ -76,9 +76,9 @@ Rank skills by calls, turn tokens or known cost. Each skill receives the tokens 
 
 Open **Profile** for the selected period’s tokens, the highest daily total, streaks and the longest session span. The span measures the time between the first and last recorded calls in a session. A streak counts consecutive local days with calls and stays current through the day after the last call. Choose **All devices** or a single computer. Select **Lifetime** to see totals for all history in the local database, including imported usage. The lifetime chart covers the last 365 days.
 
-![Widetok Profile with a year of activity, agent and model logos, and ranked tools and skills](docs/dashboard/profile.webp)
+![Widetok Profile with a year of activity, harness and model logos, and ranked tools and skills](docs/dashboard/profile.webp)
 
-The **Heatmap** shows a year of activity ending on the last day of the selected period. Hover over a square for tokens and calls. The other charts use the selected period. Choose **Hourly** for a day, **Daily** for a week or month, **Weekly** for longer periods or **Cumulative** for a running total. Agents and models rank by tokens. Tools and skills rank by calls. Widetok reads skill names from structured tool calls and explicit reads of a skill’s `SKILL.md`. Completed ZCode and OpenCode calls use the matching message metadata. Failed calls with a recorded failure status are excluded for those agents. Calls with no recoverable name are counted separately. A scan can repair earlier attribution from available logs without adding another usage record.
+The **Heatmap** shows a year of activity ending on the last day of the selected period. Hover over a square for tokens and calls. The other charts use the selected period. Choose **Hourly** for a day, **Daily** for a week or month, **Weekly** for longer periods or **Cumulative** for a running total. Harnesses and models rank by tokens. Tools and skills rank by calls. Widetok reads skill names from structured tool calls and explicit reads of a skill’s `SKILL.md`. Completed ZCode and OpenCode calls use the matching message metadata. Failed calls with a recorded failure status are excluded for those agents. Calls with no recoverable name are counted separately. A scan can repair earlier attribution from available logs without adding another usage record.
 
 Use **Edit profile** to set your nickname, username, bio, HTTPS link and photo. In **Showcase**, choose a suggested project or **Add project** to create a card. Each of the three cards can have its own picture, name, bio and GitHub repository. Enter a GitHub URL or `owner/repo`, or leave the field blank to hide the link. Choose **Edit** on a card to change or remove it. Photos and project pictures accept PNG, JPEG and WebP up to 5 MB. These settings live in `<data dir>/profile.json`. Paired computers exchange the profile, avatar and Showcase through the same encrypted vault as usage. Install the updated app on each computer. Each field syncs independently, with the latest edit winning when both computers change the same field. Showcase cards sync as a single list. Removing a photo or project also syncs. Leaving a vault preserves the local profile.
 
@@ -92,7 +92,7 @@ Use **Edit profile** to set your nickname, username, bio, HTTPS link and photo. 
 
 ChatGPT and Codex can share allowance. The provider percentages cannot be converted into a fixed number of tokens from local logs. Use **Settings → Usage** in ChatGPT for the account view. Widetok reads local logs without requesting an account password or API key.
 
-**Monthly counters** automatically show each agent with activity this calendar month. These totals reset on the first day of each month in local time. To follow a subscription cycle, select the agent, enter its renewal day and optionally a token limit. Choose **Use calendar month** to remove the override. The counter uses all recorded tokens for that agent across devices in this database, including cached tokens. A renewal on the 31st falls on the final day of shorter months. The settings stay local. These are estimates and can differ from provider usage when an agent connects to multiple accounts or models.
+**Monthly counters** automatically show each harness with activity this calendar month. These totals reset on the first day of each month in local time. To follow a subscription cycle, select the harness, enter its renewal day and optionally a token limit. Choose **Use calendar month** to remove the override. The counter uses all recorded tokens for that harness across devices in this database, including cached tokens. A renewal on the 31st falls on the final day of shorter months. The settings stay local. These are estimates and can differ from provider usage when a harness connects to multiple accounts or models.
 
 ## Sync
 
@@ -180,11 +180,11 @@ cargo run -p wt-app -- --scene noir --snap target/ui-noir.png
 
 Scenes include `yesterday`, `week`, `month`, `noir`, `noir-overview`, `cost`, `agents`, `models`, `projects`, `devices`, `tools`, `skills`, `sessions`, `profile`, `profile-share`, `allowances`, `year`, `sync`, `sync-on`, and `sync-telegram`.
 
-## Agents and attribution
+## Agent harnesses and attribution
 
 Parsers live in `crates/wt-parsers`:
 
-| Agent | Source | Notes |
+| Agent harness | Source | Notes |
 |---|---|---|
 | ZCode | `~/.zcode/cli/db/db.sqlite` | `model_usage` + `tool_usage`; cached prompt tokens subtracted from input; cost priced from the price table |
 | OpenCode | `~/.local/share/opencode/opencode*.db` | 2.x `session_message` payloads; falls back to the 1.x `message` table |
@@ -194,12 +194,12 @@ Parsers live in `crates/wt-parsers`:
 
 Only names are stored for attribution: tool call kind (`tool`, `mcp`, `skill`, `shell`, `subagent`), name, and MCP server. Prompts, code and command arguments never reach the store. Tool rows carry the full cost of each turn that used the tool, so those rows overlap.
 
-Costs are integer micro-USD. Agents that report their own cost keep it (`cost_source = reported`); otherwise the price for the canonical model name is applied (`priced`, or `unpriced` when unknown; free models are zero). Bundled prices cover the common models and `pricing update` caches LiteLLM's full table.
+Costs are integer micro-USD. Harnesses that report their own cost keep it (`cost_source = reported`); otherwise the price for the canonical model name is applied (`priced`, or `unpriced` when unknown; free models are zero). Bundled prices cover the common models and `pricing update` caches LiteLLM's full table.
 
 ## Layout
 
 - `crates/wt-core` – record model, ids, tool classification, project keys, pricing.
-- `crates/wt-parsers` – one module per agent, each with fixtures.
+- `crates/wt-parsers` – one module per harness, each with fixtures.
 - `crates/wt-store` – SQLite schema (WAL), incremental scan checkpoints, repricing, aggregated reports.
 - `crates/wt-cli` – `widetok` binary.
 - `crates/wt-app` – `widetok-app` Rune dashboard. `worker.rs` handles background jobs, `sessions.rs` handles search and pagination, `profile.rs` handles local profiles and PNG previews, `allowance_ui.rs` shows subscriptions, `sync_ui.rs` handles pairing, and `theme.rs` holds the palettes.

@@ -1126,7 +1126,7 @@ fn dashboard(s: &App, stats: &ProfileStats, p: &Pal) -> El {
         (mark, entry.name, fmt_tokens(entry.tokens), entry.share)
     };
     let agents = insights(
-        "Top agents",
+        "Top harnesses",
         p.violet,
         stats.agents.iter().map(|r| token_row(agent_entry(r, p))),
         p,
