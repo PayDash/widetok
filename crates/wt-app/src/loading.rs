@@ -97,11 +97,30 @@ fn chart(p: &Pal, profile: bool) -> El {
             );
         }
     }
-    card("loading-chart", p.primary, p)
-        .child(block(p, 132.0, 16.0))
-        .child(block(p, 194.0, 11.0))
-        .child(plot)
-        .child(block(p, 156.0, 11.0))
+    let panel = card("loading-chart", p.primary, p);
+    if profile {
+        panel
+            .child(block(p, 132.0, 16.0))
+            .child(block(p, 194.0, 11.0))
+            .child(plot)
+            .child(block(p, 156.0, 11.0))
+    } else {
+        panel.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(24.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(10.0)
+                        .child(block(p, 96.0, 12.0))
+                        .child(block(p, 144.0, 40.0))
+                        .child(block(p, 176.0, 12.0)),
+                )
+                .child(plot.grow(1.4).min_w(0.0)),
+        )
+    }
 }
 
 fn table(p: &Pal, sessions: bool) -> El {
@@ -138,6 +157,7 @@ pub(super) fn view(tab: Tab, p: &Pal, narrow: bool) -> El {
             .child(table(p, true));
     }
     if tab == Tab::Overview {
+        page = page.child(chart(p, false));
         page = if narrow {
             page.child(tiles(p, 2, false)).child(tiles(p, 2, false))
         } else {
@@ -146,8 +166,8 @@ pub(super) fn view(tab: Tab, p: &Pal, narrow: bool) -> El {
     } else {
         page = page.child(hero(p, tab));
     }
-    if matches!(tab, Tab::Overview | Tab::Profile) {
-        page.child(chart(p, tab == Tab::Profile))
+    if tab == Tab::Profile {
+        page.child(chart(p, true))
     } else {
         page.child(table(p, false))
     }

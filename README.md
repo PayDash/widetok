@@ -57,9 +57,9 @@ Data lives in `%APPDATA%\Widetok` (Windows), `~/Library/Application Support/Wide
 
 ## Dashboard
 
-Choose **Today**, **This week**, **This month** or **This year** to filter every usage tab. The left arrow goes back one period, the right arrow moves forward and clicking the selected period returns to the current one. Weeks start on Monday. Dates use your computer's local time. The CLI still accepts trailing windows through `--days`.
+Choose **Today**, **This week**, **This month** or **This year** to filter every usage tab. The left arrow goes back one period, the right arrow moves forward and clicking the selected period returns to the current one. Older periods show their date, week, month or year. Weeks start on Monday. Dates use your computer's local time. The CLI still accepts trailing windows through `--days`.
 
-- **Overview** – compare usage with the preceding calendar period. The chart groups a day by hour, weeks and months by day, and a year by week. The cost tile flags calls with missing prices.
+- **Overview** – compare usage with the preceding calendar period. The chart groups a day by hour, weeks and months by day, and a year by week. The cost tile flags calls with missing prices. **Cache hit rate** is the percentage of input tokens read from cache. The badge shows the change in percentage points from the preceding period. Hover for the exact counts.
 - **Agents / Models / Projects / Tools / Sessions** – see ranked breakdowns and recent sessions for the selected period. Filter by device and agent.
 - **Devices** – every known computer, including ones with no recorded activity in the period, with its name and operating system. Device and agent filters on other tabs do not narrow this comparison.
 - **Themes** – Widetok (blue on navy) and Noir (black / white / gray with low-contrast blue, red and green accents). The choice is remembered in `<data dir>/theme`.

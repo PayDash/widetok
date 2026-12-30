@@ -63,6 +63,12 @@ pub static TOKENS: Icon = Icon {
     body: r#"<path d="M13.2 2.5 4.6 13.6a.6.6 0 0 0 .5 1h5.1l-.9 6.9 8.6-11.1a.6.6 0 0 0-.5-1h-5.1Z" fill="currentColor"/>"#,
 };
 
+pub static CACHE: Icon = Icon {
+    name: "wt-cache",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="6" rx="8" ry="3.5"/><path d="M4 6v12c0 4.6 16 4.6 16 0V6M4 12c0 4.6 16 4.6 16 0"/></g>"#,
+};
+
 pub static COST: Icon = Icon {
     name: "wt-cost",
     view: 24.0,

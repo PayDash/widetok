@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{Pal, ThemeId};
 use wt_core::Pricing;
-use wt_store::report::{DayPoint, DeviceInfo, Period, Query, Report, Row, ToolRow};
+use wt_store::report::{DayPoint, DeviceInfo, Period, Query, Report, Row, ToolRow, Totals};
 use wt_store::sync::{self, SyncConfig, SyncOutcome, SyncRole, TelegramProgress};
 use wt_store::{Store, default_db_path, pricing_cache_path};
 
@@ -1564,6 +1564,33 @@ fn period_caption(s: &App) -> String {
     friendly_range(&first.to_string(), &last.to_string())
 }
 
+fn period_label(period: Period, today: NaiveDate) -> String {
+    let (first, last) = period.dates(today);
+    match period {
+        Period::Day(0) => "Today".into(),
+        Period::Day(1) => "Yesterday".into(),
+        Period::Week(0) => "This week".into(),
+        Period::Week(1) => "Last week".into(),
+        Period::Month(0) => "This month".into(),
+        Period::Month(1) => "Last month".into(),
+        Period::Year(0) => "This year".into(),
+        Period::Year(1) => "Last year".into(),
+        Period::Day(_) => first.format("%b %-d").to_string(),
+        Period::Week(_) => {
+            let range = friendly_range(&first.to_string(), &last.to_string());
+            if first.year() == last.year() {
+                range
+                    .trim_end_matches(&format!(", {}", last.year()))
+                    .to_string()
+            } else {
+                range
+            }
+        }
+        Period::Month(_) => first.format("%b %Y").to_string(),
+        Period::Year(_) => first.year().to_string(),
+    }
+}
+
 fn period_picker(s: &App, p: &Pal) -> El {
     let current = s.period;
     let lifetime = s.tab == Tab::Profile && s.profile.lifetime;
@@ -1607,28 +1634,19 @@ fn period_picker(s: &App, p: &Pal) -> El {
         "‹",
         offset.checked_add(1),
     ));
-    for (key, unit, present, previous, older) in [
-        ("day", Period::Day(0), "Today", "Yesterday", "Day"),
-        ("week", Period::Week(0), "This week", "Last week", "Week"),
-        (
-            "month",
-            Period::Month(0),
-            "This month",
-            "Last month",
-            "Month",
-        ),
-        ("year", Period::Year(0), "This year", "Last year", "Year"),
+    let today = Local::now().date_naive();
+    for (key, unit) in [
+        ("day", Period::Day(0)),
+        ("week", Period::Week(0)),
+        ("month", Period::Month(0)),
+        ("year", Period::Year(0)),
     ] {
         let active = !lifetime && current.with_offset(0) == unit;
-        let label = match (active, offset) {
-            (false, _) | (_, 0) => present,
-            (_, 1) => previous,
-            _ => older,
-        };
+        let label = period_label(if active { current } else { unit }, today);
         let mut button = row()
             .key(format!("period-{key}"))
             .role("button")
-            .label(label)
+            .label(label.clone())
             .h(30.0)
             .px(10.0)
             .center()
@@ -2135,22 +2153,25 @@ fn stat_tile(
         )
 }
 
-fn stat_row(r: &Report, p: &Pal, narrow: bool) -> El {
+fn cache_rate(t: &Totals) -> Option<f64> {
+    let input = t.input as f64 + t.cache_write as f64 + t.cache_read as f64;
+    if input == 0.0 {
+        return None;
+    }
+    Some(100.0 * t.cache_read as f64 / input)
+}
+
+fn stat_row(r: &Report, hint: &str, p: &Pal, narrow: bool) -> El {
     let t = &r.totals;
     let prev = &r.prev;
     let days = r.days;
-    let hint = match r.period {
-        Some(Period::Day(0)) => "vs yesterday",
-        Some(Period::Week(0)) => "vs last week",
-        Some(Period::Month(0)) => "vs last month",
-        Some(Period::Year(0)) => "vs last year",
-        Some(Period::Day(_)) => "vs previous day",
-        Some(Period::Week(_)) => "vs previous week",
-        Some(Period::Month(_)) => "vs previous month",
-        Some(Period::Year(_)) => "vs previous year",
-        None => "vs previous period",
+    let rate = cache_rate(t);
+    let change = match rate.zip(cache_rate(prev)) {
+        None => "—".into(),
+        Some((current, previous)) if (current - previous).abs() < 0.05 => "0 pp".into(),
+        Some((current, previous)) => format!("{:+.1} pp", current - previous),
     };
-    let (tok_t, tok_c) = delta_chip(delta(t.tokens as f64, prev.tokens as f64), false, p);
+    let input = t.input + t.cache_read + t.cache_write;
     let (cost_t, cost_c) = if t.unpriced_calls > 0 {
         (format!("{} unpriced", fmt_int(t.unpriced_calls)), p.warning)
     } else {
@@ -2168,16 +2189,23 @@ fn stat_row(r: &Report, p: &Pal, narrow: bool) -> El {
     };
     let tiles = [
         stat_tile(
-            "stat-tokens",
-            "TOKENS",
-            &fmt_tokens(t.tokens),
-            &tok_t,
-            tok_c,
-            hint,
-            &ic::TOKENS,
+            "stat-cache",
+            "CACHE HIT RATE",
+            &rate.map_or_else(|| "—".into(), |rate| format!("{rate:.1}%")),
+            &change,
+            p.primary_hi,
+            &format!("{} of {} input tokens", fmt_tokens(t.cache_read), fmt_tokens(input)),
+            &ic::CACHE,
             p.primary,
             p,
-        ),
+        )
+        .help(format!(
+            "{} cached reads out of {} input tokens · {} fresh · {} written to cache · Change vs previous period in percentage points",
+            fmt_int(t.cache_read),
+            fmt_int(input),
+            fmt_int(t.input),
+            fmt_int(t.cache_write)
+        )),
         stat_tile(
             "stat-cost",
             "COST",
@@ -2303,7 +2331,7 @@ fn chart_points(r: &Report) -> Vec<DayPoint> {
         .collect()
 }
 
-fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
+fn token_summary(r: &Report, s: &App, hint: &str, p: &Pal) -> El {
     let metric = s.metric;
     let now = Local::now();
     let today = if r.to_day == today_key() && !r.hourly.is_empty() {
@@ -2330,7 +2358,7 @@ fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
     };
     let mut bars = row()
         .w_full()
-        .h(184.0)
+        .h(84.0)
         .gap(bar_gap)
         .items_end()
         .radial_gradient(
@@ -2349,14 +2377,14 @@ fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
         } else {
             0.0
         };
-        let h = if *v > 0.0 { 8.0 + frac * 168.0 } else { 3.0 };
+        let h = if *v > 0.0 { 5.0 + frac * 75.0 } else { 3.0 };
         let bar = vertical_bar(h, top_r, is_today, *v <= 0.0, p);
         bars = bars.child(
             row()
                 .key(format!("dbar-{i}"))
                 .grow(1.0)
                 .min_w(0.0)
-                .h(184.0)
+                .h(84.0)
                 .items_end()
                 .help(format!(
                     "{} · {} tokens · {}",
@@ -2399,44 +2427,94 @@ fn daily_card(r: &Report, s: &App, p: &Pal) -> El {
         }
     }
 
-    card("daily-card", p.primary, p)
-        .grow(1.9)
+    let unit = if hourly {
+        "hour"
+    } else if weekly {
+        "week"
+    } else {
+        "day"
+    };
+    let chart = col()
+        .key("chart-daily")
+        .grow(1.4)
         .min_w(0.0)
-        .gap(12.0)
+        .gap(7.0)
         .child(
             row()
                 .w_full()
-                .gap(12.0)
-                .items_start()
+                .items_center()
                 .justify_between()
-                .child(card_header(
-                    if hourly {
-                        "Hourly usage"
-                    } else if weekly {
-                        "Weekly usage"
-                    } else {
-                        "Daily usage"
-                    },
-                    match (hourly, weekly, metric) {
-                        (true, _, Metric::Tokens) => "Tokens processed per hour",
-                        (true, _, Metric::Cost) => "Spend per hour in USD",
-                        (false, false, Metric::Tokens) => "Tokens processed per day",
-                        (false, false, Metric::Cost) => "Spend per day in USD",
-                        (false, true, Metric::Tokens) => "Tokens processed per week",
-                        (false, true, Metric::Cost) => "Spend per week in USD",
-                    },
-                    p,
-                ))
+                .child(
+                    text(match metric {
+                        Metric::Tokens => format!("Tokens per {unit}"),
+                        Metric::Cost => format!("Cost per {unit}"),
+                    })
+                    .font(st_caption())
+                    .color(p.text_secondary),
+                )
                 .child(metric_toggle(metric, p)),
         )
+        .child(bars)
+        .child(hairline(p))
+        .child(axis);
+
+    let tokens = r.totals.tokens;
+    let (change, color) = delta_chip(delta(tokens as f64, r.prev.tokens as f64), false, p);
+    let total = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .child(section_label("TOTAL TOKENS", p))
         .child(
-            col()
-                .key("chart-daily")
-                .w_full()
+            text(fmt_tokens(tokens))
+                .font(st_hero())
+                .text_gradient(Gradient::linear(
+                    PI,
+                    [(0.0, p.text), (0.6, p.text), (1.0, p.primary_hi)],
+                ))
+                .single_line(),
+        )
+        .child(
+            row()
+                .items_center()
                 .gap(8.0)
-                .child(bars)
-                .child(hairline(p))
-                .child(axis),
+                .flex_wrap()
+                .child(pill(&change, color))
+                .child(
+                    text(hint)
+                        .font(st_caption())
+                        .color(p.text_secondary)
+                        .single_line(),
+                )
+                .child(
+                    text(fmt_int(tokens))
+                        .font(st_mono(11.0, 500.0))
+                        .color(p.text_secondary)
+                        .single_line(),
+                ),
+        );
+    glass(20.0, p.primary, p)
+        .key("stat-tokens")
+        .w_full()
+        .padding(22.0)
+        .radial_gradient(
+            [0.16, 0.3],
+            [640.0, 300.0],
+            [
+                (0.0, p.primary.alpha(0.30)),
+                (0.42, p.primary.alpha(0.09)),
+                (1.0, p.primary.alpha(0.0)),
+            ],
+        )
+        .border_gradient(1.0, p.primary_hi.alpha(0.55), p.border_soft)
+        .box_shadow(glow_shadow(p.glow.alpha(0.42), 10.0, 30.0, -10.0))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(24.0)
+                .child(total)
+                .child(chart),
         )
 }
 
@@ -2575,7 +2653,7 @@ fn breakdown_card(
         return c.child(empty_note("No data in this period.", p));
     }
     for (i, e) in rows.iter().take(6).enumerate() {
-        let mut line = row().w_full().items_center().gap(9.0).child(
+        let mut line = row().w_full().items_center().gap(7.0).child(
             text(format!("{:02}", i + 1))
                 .font(st_mono(10.0, 500.0))
                 .color(if i == 0 { e.tint } else { p.text_muted })
@@ -2594,6 +2672,7 @@ fn breakdown_card(
             .child(tile)
             .child(
                 text(e.name.clone())
+                    .help(e.name.clone())
                     .font(st_name())
                     .color(p.text)
                     .grow(1.0)
@@ -2614,7 +2693,6 @@ fn breakdown_card(
                     } else {
                         p.text_muted
                     })
-                    .w(72.0)
                     .align(Align::End)
                     .single_line(),
             );
@@ -2982,15 +3060,23 @@ fn devices_strip(r: &Report, p: &Pal) -> El {
 }
 
 fn overview(r: &Report, s: &App, p: &Pal, narrow: bool) -> El {
+    let period = r.period.unwrap_or(s.period);
+    let previous = period.with_offset(period.offset().saturating_add(1));
+    let label = period_label(previous, Local::now().date_naive());
+    let hint = if previous.offset() == 1 {
+        format!("vs {}", label.to_lowercase())
+    } else {
+        format!("vs {label}")
+    };
     let mut page = col()
         .key("tab-overview")
         .w_full()
         .gap(16.0)
-        .child(stat_row(r, p, narrow));
+        .child(token_summary(r, s, &hint, p))
+        .child(stat_row(r, &hint, p, narrow));
     if !r.devices.is_empty() && (s.sync.is_some() || r.facets.devices.len() > 1) {
         page = page.child(devices_strip(r, p));
     }
-    let daily = daily_card(r, s, p);
     let agents = agent_split_card(r, s, p);
     let models = breakdown_card(
         "models-card",
@@ -3011,8 +3097,7 @@ fn overview(r: &Report, s: &App, p: &Pal, narrow: bool) -> El {
     let tools = tools_card(r, false, "tools-card", p).grow(1.35).min_w(0.0);
     let sessions = sessions_card(r, s, p).grow(1.0).min_w(0.0);
     if narrow {
-        page.child(daily)
-            .child(agents)
+        page.child(agents)
             .child(models)
             .child(projects)
             .child(tools)
@@ -3023,14 +3108,7 @@ fn overview(r: &Report, s: &App, p: &Pal, narrow: bool) -> El {
                 .w_full()
                 .gap(16.0)
                 .items_stretch()
-                .child(daily)
-                .child(agents),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(16.0)
-                .items_stretch()
+                .child(agents)
                 .child(models)
                 .child(projects),
         )
@@ -3987,6 +4065,7 @@ mod tests {
             "devices-strip",
             "device-card-dev-mac",
             "stat-tokens",
+            "stat-cache",
             "stat-cost",
             "chart-daily",
             "chart-agents",
@@ -4308,6 +4387,24 @@ mod tests {
         assert!(rt.presented("chart-daily").is_some());
         rt.click("metric-tokens");
         assert_eq!(rt.state.metric, Metric::Tokens);
+    }
+
+    #[test]
+    fn historical_labels_and_cache_rate() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        assert_eq!(period_label(Period::Day(2), date), "Dec 28");
+        assert_eq!(period_label(Period::Week(2), date), "Dec 14 – 20");
+        assert_eq!(period_label(Period::Month(2), date), "Oct 2026");
+        assert_eq!(period_label(Period::Year(2), date), "2024");
+        assert_eq!(cache_rate(&Totals::default()), None);
+        let totals = Totals {
+            input: 10,
+            cache_read: 75,
+            cache_write: 15,
+            output: 50,
+            ..Default::default()
+        };
+        assert_eq!(cache_rate(&totals), Some(75.0));
     }
 
     #[test]
