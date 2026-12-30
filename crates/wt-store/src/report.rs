@@ -206,7 +206,9 @@ fn scope(alias: &str, filter: &Filter, from_ms: i64, to_ms: i64, out: &mut Vec<V
     };
     out.push(from_ms.into());
     out.push(to_ms.into());
-    let mut sql = format!("{} >= ? AND {} < ?", col("ts_ms"), col("ts_ms"));
+    // The unary plus keeps SQLite from walking usage_ts with random row lookups;
+    // a sequential table scan is far cheaper for report-wide ranges.
+    let mut sql = format!("+{} >= ? AND +{} < ?", col("ts_ms"), col("ts_ms"));
     if let Some(device) = &filter.device {
         sql.push_str(&format!(" AND {} = ?", col("device_id")));
         out.push(Value::Text(device.clone()));
@@ -218,36 +220,81 @@ fn scope(alias: &str, filter: &Filter, from_ms: i64, to_ms: i64, out: &mut Vec<V
     sql
 }
 
-fn totals(store: &Store, filter: &Filter, from_ms: i64, to_ms: i64) -> Result<Totals, String> {
+/// Materializes the filtered usage rows once so the planner scans the table
+/// instead of picking a secondary index for grouping or window ordering.
+fn usage_cte(filter: &Filter, from_ms: i64, to_ms: i64, out: &mut Vec<Value>) -> String {
+    let where_sql = scope("", filter, from_ms, to_ms, out);
+    format!("WITH u AS MATERIALIZED (SELECT * FROM usage WHERE {where_sql})")
+}
+
+/// Copies the filtered range into a temp table shared by every panel query.
+fn create_scope(store: &Store, filter: &Filter, from_ms: i64, to_ms: i64) -> Result<(), String> {
     let mut values = Vec::new();
     let where_sql = scope("", filter, from_ms, to_ms, &mut values);
+    let conn = store.conn();
+    conn.execute_batch("DROP TABLE IF EXISTS temp.wt_scope")
+        .map_err(|e| e.to_string())?;
+    conn.execute(
+        &format!("CREATE TEMP TABLE wt_scope AS SELECT * FROM usage WHERE {where_sql}"),
+        params_from_iter(values.iter()),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn drop_scope(store: &Store) {
+    let _ = store
+        .conn()
+        .execute_batch("DROP TABLE IF EXISTS temp.wt_scope");
+}
+
+const TOTALS_COLUMNS: &str = "COALESCE(SUM((input + output + cache_read + cache_write)),0),
+    COALESCE(SUM(cost_micros),0), COUNT(*), COALESCE(SUM(input),0), COALESCE(SUM(output),0),
+    COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0), COALESCE(SUM(reasoning),0),
+    COUNT(DISTINCT date(ts_ms / 1000.0, 'unixepoch', 'localtime')),
+    COALESCE(SUM(CASE WHEN cost_source='unpriced' THEN 1 ELSE 0 END),0)";
+
+fn read_totals(store: &Store, sql: &str, values: &[Value]) -> Result<Totals, String> {
     store
         .conn()
-        .query_row(
-            &format!(
-                "SELECT COALESCE(SUM({TOKEN_SUM}),0), COALESCE(SUM(cost_micros),0), COUNT(*),
-                        COALESCE(SUM(input),0), COALESCE(SUM(output),0), COALESCE(SUM(cache_read),0),
-                        COALESCE(SUM(cache_write),0), COALESCE(SUM(reasoning),0), COUNT(DISTINCT {LOCAL_DAY}),
-                        COALESCE(SUM(CASE WHEN cost_source='unpriced' THEN 1 ELSE 0 END),0)
-                 FROM usage WHERE {where_sql}"
-            ),
-            params_from_iter(values.iter()),
-            |r| {
-                Ok(Totals {
-                    tokens: r.get(0)?,
-                    cost_micros: r.get(1)?,
-                    calls: r.get(2)?,
-                    input: r.get(3)?,
-                    output: r.get(4)?,
-                    cache_read: r.get(5)?,
-                    cache_write: r.get(6)?,
-                    reasoning: r.get(7)?,
-                    active_days: r.get(8)?,
-                    unpriced_calls: r.get(9)?,
-                })
-            },
-        )
+        .query_row(sql, params_from_iter(values.iter()), |r| {
+            Ok(Totals {
+                tokens: r.get(0)?,
+                cost_micros: r.get(1)?,
+                calls: r.get(2)?,
+                input: r.get(3)?,
+                output: r.get(4)?,
+                cache_read: r.get(5)?,
+                cache_write: r.get(6)?,
+                reasoning: r.get(7)?,
+                active_days: r.get(8)?,
+                unpriced_calls: r.get(9)?,
+            })
+        })
         .map_err(|e| e.to_string())
+}
+
+fn totals_scope(store: &Store) -> Result<Totals, String> {
+    read_totals(
+        store,
+        &format!("SELECT {TOTALS_COLUMNS} FROM wt_scope"),
+        &[],
+    )
+}
+
+fn totals_range(
+    store: &Store,
+    filter: &Filter,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<Totals, String> {
+    let mut values = Vec::new();
+    let cte = usage_cte(filter, from_ms, to_ms, &mut values);
+    read_totals(
+        store,
+        &format!("{cte} SELECT {TOTALS_COLUMNS} FROM u"),
+        &values,
+    )
 }
 
 fn query_rows<T>(
@@ -263,18 +310,11 @@ fn query_rows<T>(
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
-fn breakdown(
-    store: &Store,
-    select: &str,
-    filter: &Filter,
-    from_ms: i64,
-    to_ms: i64,
-    total_tokens: u64,
-) -> Result<Vec<Row>, String> {
-    let mut values = Vec::new();
-    let where_sql = scope("usage", filter, from_ms, to_ms, &mut values);
-    let sql = format!("{select} FROM usage WHERE {where_sql} GROUP BY 1 ORDER BY 2 DESC LIMIT 12");
-    let rows = query_rows(store, &sql, &values, |r| {
+fn breakdown(store: &Store, select: &str, total_tokens: u64) -> Result<Vec<Row>, String> {
+    let sql = format!(
+        "SELECT {select}, SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*) FROM wt_scope u GROUP BY 1 ORDER BY 2 DESC LIMIT 12"
+    );
+    let rows = query_rows(store, &sql, &[], |r| {
         Ok(Row {
             name: r.get(0)?,
             tokens: r.get(1)?,
@@ -374,63 +414,61 @@ impl Store {
             .conn()
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
-        let t = totals(self, &filter, from_ms, now + 1)?;
-        let prev = totals(self, &filter, prev_from, from_ms)?;
-
-        let [agents, models, projects] = self.rankings(&filter, from_ms, now + 1, t.tokens)?;
-        let devices = self.devices_breakdown(&filter, from_ms, now + 1, t.tokens)?;
-        let tools = self.top_tools(&filter, from_ms, now + 1, 12)?;
-        let skills = self.skills(&filter, from_ms, now + 1)?;
-        // The headline needs a complete current and previous month, even on a 7-day report.
-        let history = days.max(62);
-        let start = today - Days::new(u64::from(history - 1));
-        let mut calendar = self.daily(start, history, &filter, start_of_day(start)?, now + 1)?;
-        let daily = calendar[calendar.len() - days as usize..].to_vec();
-        calendar.drain(..calendar.len() - 62);
-        let sessions = self.session_rows(&filter, from_ms, now + 1, "", 0, false)?;
-        let facets = self.facets(from_ms, now + 1)?;
-
-        snapshot.commit().map_err(|e| e.to_string())?;
-        Ok(Report {
-            generated_at_ms: now,
-            days,
-            from_day: first.to_string(),
-            to_day: today.to_string(),
-            filter,
-            totals: t,
-            prev,
-            agents,
-            models,
-            projects,
-            devices,
-            tools,
-            skills,
-            calendar,
-            daily,
-            session_count: sessions.total,
-            sessions: sessions.rows,
-            facets,
-        })
+        let result = (|| -> Result<Report, String> {
+            create_scope(self, &filter, from_ms, now + 1)?;
+            let t = totals_scope(self)?;
+            let prev = totals_range(self, &filter, prev_from, from_ms)?;
+            let [agents, models, projects] = self.rankings(t.tokens)?;
+            let devices = self.devices_breakdown(t.tokens)?;
+            let tools = self.top_tools(12)?;
+            let skills = self.skills_scope()?;
+            // The headline needs a complete current and previous month, even on a 7-day report.
+            let history = days.max(62);
+            let start = today - Days::new(u64::from(history - 1));
+            let mut calendar = if history == days {
+                calendar_days(start, history, self.active_days_scope()?)
+            } else {
+                self.daily(start, history, &filter, start_of_day(start)?, now + 1)?
+            };
+            let daily = calendar[calendar.len() - days as usize..].to_vec();
+            calendar.drain(..calendar.len() - 62);
+            let sessions = self.session_rows(from_ms, now + 1, "", 0, false)?;
+            let facets = self.facets(from_ms, now + 1)?;
+            snapshot.commit().map_err(|e| e.to_string())?;
+            Ok(Report {
+                generated_at_ms: now,
+                days,
+                from_day: first.to_string(),
+                to_day: today.to_string(),
+                filter: filter.clone(),
+                totals: t,
+                prev,
+                agents,
+                models,
+                projects,
+                devices,
+                tools,
+                skills,
+                calendar,
+                daily,
+                session_count: sessions.total,
+                sessions: sessions.rows,
+                facets,
+            })
+        })();
+        drop_scope(self);
+        result
     }
 
-    fn devices_breakdown(
-        &self,
-        filter: &Filter,
-        from_ms: i64,
-        to_ms: i64,
-        total_tokens: u64,
-    ) -> Result<Vec<DeviceRow>, String> {
-        let mut values = Vec::new();
-        let where_sql = scope("u", filter, from_ms, to_ms, &mut values);
+    fn devices_breakdown(&self, total_tokens: u64) -> Result<Vec<DeviceRow>, String> {
         let sql = format!(
             "SELECT u.device_id, COALESCE(d.name, 'Unknown device'), COALESCE(d.platform, ''),
                     COALESCE(d.is_local, 0), SUM({}), SUM(u.cost_micros), COUNT(*), MAX(u.ts_ms)
-             FROM usage u LEFT JOIN devices d ON d.device_id = u.device_id
-             WHERE {where_sql}
+             FROM wt_scope u LEFT JOIN devices d ON d.device_id = u.device_id
              GROUP BY u.device_id ORDER BY 5 DESC LIMIT 16",
             "(u.input + u.output + u.cache_read + u.cache_write)"
         );
-        let rows = query_rows(self, &sql, &values, |r| {
+        let rows = query_rows(self, &sql, &[], |r| {
             Ok(DeviceRow {
                 device_id: r.get(0)?,
                 name: r.get(1)?,
@@ -457,13 +495,15 @@ impl Store {
     }
 
     fn facets(&self, from_ms: i64, to_ms: i64) -> Result<Facets, String> {
+        let mut values = Vec::new();
+        let cte = usage_cte(&Filter::default(), from_ms, to_ms, &mut values);
         let agents = query_rows(
             self,
             &format!(
-                "SELECT agent FROM usage WHERE ts_ms >= ?1 AND ts_ms < ?2
+                "{cte} SELECT agent FROM u
                      GROUP BY agent ORDER BY SUM({TOKEN_SUM}) DESC LIMIT 12"
             ),
-            &[from_ms.into(), to_ms.into()],
+            &values,
             |r| r.get(0),
         )?;
         let devices = query_rows(
@@ -484,25 +524,15 @@ impl Store {
         Ok(Facets { agents, devices })
     }
 
-    fn top_tools(
-        &self,
-        filter: &Filter,
-        from_ms: i64,
-        to_ms: i64,
-        limit: usize,
-    ) -> Result<Vec<ToolRow>, String> {
-        let mut values = Vec::new();
-        let where_sql = scope("u", filter, from_ms, to_ms, &mut values);
-        values.push(Value::Integer(limit as i64));
-        let sql = format!(
+    fn top_tools(&self, limit: usize) -> Result<Vec<ToolRow>, String> {
+        let values = [Value::Integer(limit as i64)];
+        let sql =
             "SELECT t.kind, t.name, t.server, SUM(t.count) AS calls, COUNT(DISTINCT u.id) AS turns,
                     SUM(u.cost_micros) AS cost
-             FROM turn_tools t JOIN usage u ON u.id = t.usage_id
-             WHERE {where_sql}
+             FROM wt_scope u JOIN turn_tools t ON t.usage_id = u.id
              GROUP BY t.kind, COALESCE(t.server, ''), t.name
-             ORDER BY cost DESC, calls DESC LIMIT ?"
-        );
-        query_rows(self, &sql, &values, |r| {
+             ORDER BY cost DESC, calls DESC LIMIT ?";
+        query_rows(self, sql, &values, |r| {
             Ok(ToolRow {
                 kind: r.get(0)?,
                 name: r.get(1)?,
@@ -514,23 +544,21 @@ impl Store {
         })
     }
 
-    fn skills(&self, filter: &Filter, from_ms: i64, to_ms: i64) -> Result<Vec<SkillRow>, String> {
-        let mut values = Vec::new();
-        let clause = scope("u", filter, from_ms, to_ms, &mut values);
+    fn skills_scope(&self) -> Result<Vec<SkillRow>, String> {
         let sql = format!(
             "WITH invocations AS (
                 SELECT u.id, CASE WHEN t.kind = 'tool' OR lower(trim(t.name)) IN ('', 'unknown')
                     THEN '' ELSE trim(t.name) END AS skill, SUM(t.count) AS calls,
                     {TOKEN_SUM} AS tokens, u.cost_micros, u.cost_source, u.ts_ms
-                FROM turn_tools t JOIN usage u ON u.id = t.usage_id
-                WHERE {clause} AND (t.kind = 'skill' OR (t.kind = 'tool' AND lower(t.name) = 'skill'))
+                FROM wt_scope u JOIN turn_tools t ON t.usage_id = u.id
+                WHERE t.kind = 'skill' OR (t.kind = 'tool' AND lower(t.name) = 'skill')
                 GROUP BY u.id, skill
             )
             SELECT skill, SUM(calls), COUNT(*), SUM(tokens), SUM(cost_micros),
                    SUM(cost_source = 'unpriced'), MAX(ts_ms)
             FROM invocations GROUP BY skill ORDER BY 2 DESC, 1"
         );
-        query_rows(self, &sql, &values, |r| {
+        query_rows(self, &sql, &[], |r| {
             Ok(SkillRow {
                 name: r.get(0)?,
                 calls: r.get(1)?,
@@ -562,10 +590,10 @@ impl Store {
         to_ms: i64,
     ) -> Result<Vec<DayPoint>, String> {
         let mut values = Vec::new();
-        let where_sql = scope("", filter, from_ms, to_ms, &mut values);
+        let cte = usage_cte(filter, from_ms, to_ms, &mut values);
         let sql = format!(
-            "SELECT {LOCAL_DAY}, SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*) FROM usage
-             WHERE {where_sql} GROUP BY 1 ORDER BY 1"
+            "{cte} SELECT {LOCAL_DAY}, SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*)
+             FROM u GROUP BY 1 ORDER BY 1"
         );
         query_rows(self, &sql, &values, |r| {
             Ok(DayPoint {
@@ -577,28 +605,28 @@ impl Store {
         })
     }
 
-    fn rankings(
-        &self,
-        filter: &Filter,
-        from_ms: i64,
-        to_ms: i64,
-        tokens: u64,
-    ) -> Result<[Vec<Row>; 3], String> {
-        let rank = |field: &str| {
-            breakdown(
-                self,
-                &format!("SELECT {field}, SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*)"),
-                filter,
-                from_ms,
-                to_ms,
-                tokens,
-            )
-        };
+    fn active_days_scope(&self) -> Result<Vec<DayPoint>, String> {
+        let sql = format!(
+            "SELECT {LOCAL_DAY}, SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*)
+             FROM wt_scope GROUP BY 1 ORDER BY 1"
+        );
+        query_rows(self, &sql, &[], |r| {
+            Ok(DayPoint {
+                day: r.get(0)?,
+                tokens: r.get(1)?,
+                cost_micros: r.get(2)?,
+                calls: r.get(3)?,
+            })
+        })
+    }
+
+    fn rankings(&self, tokens: u64) -> Result<[Vec<Row>; 3], String> {
+        let rank = |field: &str| breakdown(self, field, tokens);
         Ok([
             rank("agent")?,
             rank("model")?,
             rank(
-                "COALESCE((SELECT label FROM projects p WHERE p.project_id = usage.project_id), 'no project')",
+                "COALESCE((SELECT label FROM projects p WHERE p.project_id = u.project_id), 'no project')",
             )?,
         ])
     }
@@ -615,66 +643,68 @@ impl Store {
             .conn()
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
-        let totals = totals(self, &filter, i64::MIN, end)?;
-        let [agents, models, projects] = self.rankings(&filter, i64::MIN, end, totals.tokens)?;
-        let active = self.active_days(&filter, i64::MIN, end)?;
-        let (longest, current) = streaks(&active, today)?;
-        let peak = active.iter().map(|d| d.tokens).max().unwrap_or_default();
-        let daily = calendar_days(today - Days::new(364), 365, active);
-        let mut values = Vec::new();
-        let clause = scope("u", &filter, i64::MIN, end, &mut values);
-        let span = self
-            .conn()
-            .query_row(
-                &format!(
+        let result = (|| -> Result<ProfileStats, String> {
+            create_scope(self, &filter, i64::MIN, end)?;
+            let totals = totals_scope(self)?;
+            let [agents, models, projects] = self.rankings(totals.tokens)?;
+            let active = self.active_days_scope()?;
+            let (longest, current) = streaks(&active, today)?;
+            let peak = active.iter().map(|d| d.tokens).max().unwrap_or_default();
+            let daily = calendar_days(today - Days::new(364), 365, active);
+            let span = self
+                .conn()
+                .query_row(
                     "SELECT COALESCE(MAX(span), 0) FROM (
-             SELECT MAX(ts_ms) - MIN(ts_ms) AS span FROM usage u WHERE {clause}
-             GROUP BY device_id, agent, session_id)"
-                ),
-                params_from_iter(&values),
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        let top = |kind: &str| {
-            query_rows(
-                self,
-                &format!(
-            "SELECT t.name, SUM(t.count) FROM turn_tools t JOIN usage u ON u.id = t.usage_id
-             WHERE {clause} AND {kind}
+             SELECT MAX(ts_ms) - MIN(ts_ms) AS span FROM wt_scope
+             GROUP BY device_id, agent, session_id)",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            let top = |kind: &str| {
+                query_rows(
+                    self,
+                    &format!(
+                        "SELECT t.name, SUM(t.count) FROM turn_tools t JOIN wt_scope u ON u.id = t.usage_id
+             WHERE {kind}
              GROUP BY t.name ORDER BY 2 DESC, 1 LIMIT 5"
-        ),
-                &values,
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-        };
-        let tools = top("t.kind != 'skill' AND NOT (t.kind = 'tool' AND lower(t.name) = 'skill')")?;
-        let rows = self.skills(&filter, i64::MIN, end)?;
-        let unnamed_skills = rows
-            .iter()
-            .filter(|r| r.name.is_empty())
-            .map(|r| r.calls)
-            .sum();
-        let skills = rows
-            .into_iter()
-            .filter(|r| !r.name.is_empty())
-            .take(5)
-            .map(|r| (r.name, r.calls))
-            .collect();
-        snapshot.commit().map_err(|e| e.to_string())?;
-        Ok(ProfileStats {
-            totals,
-            peak,
-            longest,
-            current,
-            span_ms: span,
-            daily,
-            agents,
-            models,
-            projects,
-            tools,
-            skills,
-            unnamed_skills,
-        })
+                    ),
+                    &[],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            };
+            let tools =
+                top("t.kind != 'skill' AND NOT (t.kind = 'tool' AND lower(t.name) = 'skill')")?;
+            let rows = self.skills_scope()?;
+            let unnamed_skills = rows
+                .iter()
+                .filter(|r| r.name.is_empty())
+                .map(|r| r.calls)
+                .sum();
+            let skills = rows
+                .into_iter()
+                .filter(|r| !r.name.is_empty())
+                .take(5)
+                .map(|r| (r.name, r.calls))
+                .collect();
+            snapshot.commit().map_err(|e| e.to_string())?;
+            Ok(ProfileStats {
+                totals,
+                peak,
+                longest,
+                current,
+                span_ms: span,
+                daily,
+                agents,
+                models,
+                projects,
+                tools,
+                skills,
+                unnamed_skills,
+            })
+        })();
+        drop_scope(self);
+        result
     }
 
     pub fn sessions_page(
@@ -690,63 +720,73 @@ impl Store {
             device: query.device.clone(),
             agent: query.agent.clone(),
         };
+        let from_ms = start_of_day(first)?;
+        let to_ms = now.timestamp_millis() + 1;
         let snapshot = self
             .conn()
             .unchecked_transaction()
             .map_err(|e| e.to_string())?;
-        let result = self.session_rows(
-            &filter,
-            start_of_day(first)?,
-            now.timestamp_millis() + 1,
-            search.trim(),
-            page,
-            true,
-        )?;
-        snapshot.commit().map_err(|e| e.to_string())?;
-        Ok(result)
+        let result = (|| -> Result<SessionPage, String> {
+            create_scope(self, &filter, from_ms, to_ms)?;
+            let page = self.session_rows(from_ms, to_ms, search.trim(), page, true)?;
+            snapshot.commit().map_err(|e| e.to_string())?;
+            Ok(page)
+        })();
+        drop_scope(self);
+        result
     }
 
     fn session_rows(
         &self,
-        filter: &Filter,
         from_ms: i64,
         to_ms: i64,
         search: &str,
         page: usize,
         details: bool,
     ) -> Result<SessionPage, String> {
-        let mut values = Vec::new();
-        let where_sql = scope("u", filter, from_ms, to_ms, &mut values);
-        values.push(search.to_string().into());
-        values.push((SESSION_PAGE_SIZE as i64).into());
-        values.push(
-            i64::try_from(page.saturating_mul(SESSION_PAGE_SIZE))
-                .unwrap_or(i64::MAX)
-                .into(),
-        );
+        let limit: Value = (SESSION_PAGE_SIZE as i64).into();
+        let offset: Value = i64::try_from(page.saturating_mul(SESSION_PAGE_SIZE))
+            .unwrap_or(i64::MAX)
+            .into();
+        // The single MAX aggregate picks project/model from the latest turn,
+        // avoiding a ROW_NUMBER window over every turn in the range.
+        let (filter_sql, values) = if search.is_empty() {
+            (String::new(), vec![limit, offset])
+        } else {
+            (
+                ", matched AS (
+                    SELECT DISTINCT agent, session_id, device_id FROM turns
+                    WHERE instr(lower(agent || ' ' || session_id || ' ' || device || ' ' ||
+                        project || ' ' || model), lower(?)) > 0
+                 )"
+                .to_string(),
+                vec![search.to_string().into(), limit, offset],
+            )
+        };
+        let join_sql = if search.is_empty() {
+            ""
+        } else {
+            "JOIN matched m ON m.agent = g.agent
+                AND m.session_id = g.session_id AND m.device_id = g.device_id"
+        };
         let sql = format!(
             "WITH turns AS (
-                SELECT u.agent, u.session_id, u.device_id, COALESCE(d.name, 'Unknown') AS device,
-                       COALESCE(p.label, '') AS project, u.model, u.ts_ms, {TOKEN_SUM} AS tokens,
-                       u.cost_micros, ROW_NUMBER() OVER (
-                           PARTITION BY u.agent, u.session_id, u.device_id ORDER BY u.ts_ms DESC, u.id DESC
-                       ) AS latest
-                FROM usage u LEFT JOIN devices d ON d.device_id = u.device_id
+                SELECT u.agent AS agent, u.session_id AS session_id, u.device_id AS device_id,
+                       COALESCE(d.name, 'Unknown') AS device, COALESCE(p.label, '') AS project,
+                       u.model AS model, u.ts_ms AS ts_ms, {TOKEN_SUM} AS tokens,
+                       u.cost_micros AS cost, u.id AS id
+                FROM wt_scope u LEFT JOIN devices d ON d.device_id = u.device_id
                 LEFT JOIN projects p ON p.project_id = u.project_id
-                WHERE {where_sql}
-             ), sessions AS (
-                SELECT agent, session_id, device_id, device, MAX(ts_ms) AS last_used,
-                       MAX(CASE WHEN latest = 1 THEN project END) AS project,
-                       MAX(CASE WHEN latest = 1 THEN model END) AS model,
-                       SUM(tokens) AS tokens, SUM(cost_micros) AS cost, COUNT(*) AS calls
+             ), grouped AS (
+                SELECT agent, session_id, device_id, device, project, model,
+                       CAST(substr(MAX(printf('%015d', ts_ms) || id), 1, 15) AS INTEGER) AS last_used,
+                       SUM(tokens) AS tokens, SUM(cost) AS cost, COUNT(*) AS calls
                 FROM turns GROUP BY agent, session_id, device_id
-                HAVING MAX(instr(lower(agent || ' ' || session_id || ' ' || device || ' ' ||
-                    project || ' ' || model), lower(?))) > 0
-             )
-             SELECT s.agent, s.session_id, s.device, s.project, s.model, s.last_used, s.tokens,
-                    s.cost, s.calls, COUNT(*) OVER (), s.device_id
-             FROM sessions s
-             ORDER BY s.last_used DESC, s.agent, s.device_id, s.session_id LIMIT ? OFFSET ?"
+             ){filter_sql}
+             SELECT g.agent, g.session_id, g.device, g.project, g.model, g.last_used,
+                    g.tokens, g.cost, g.calls, COUNT(*) OVER (), g.device_id
+             FROM grouped g {join_sql}
+             ORDER BY g.last_used DESC, g.agent, g.device_id, g.session_id LIMIT ? OFFSET ?"
         );
         let rows = query_rows(self, &sql, &values, |r| {
             Ok((
