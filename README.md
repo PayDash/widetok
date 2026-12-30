@@ -4,6 +4,10 @@ Widetok tracks AI token usage and estimated costs across your Mac and Windows co
 
 [Run locally](#run) · [Dashboard](#dashboard) · [Profile](#profile) · [Subscription allowances](#subscription-allowances) · [Telegram setup](#telegram-setup) · [Supported agents](#agents-and-attribution)
 
+![Widetok Overview showing daily token usage, estimated costs and a Mac and Windows PC side by side](docs/dashboard/overview.webp)
+
+*The dashboard screenshots use sample data, including fictional devices, projects and a profile.* [View the Noir theme](docs/dashboard/noir-overview.webp)
+
 ## Run
 
 Use Rust stable (1.99 or newer). On macOS, run the commands below in Terminal from the repository root.
@@ -34,15 +38,22 @@ Data lives in `%APPDATA%\Widetok` (Windows), `~/Library/Application Support/Wide
 
 - **Overview** – choose **Today**, **This week** (Monday through today) or **This month** (first of the month through today) for the headline. The comparison uses the preceding calendar day, week or month. The top bar controls the trailing period for the other cards, charts and tables.
 - **Agents / Models / Projects / Tools / Sessions** – ranked breakdowns and recent sessions for 7, 30, 90 or 365 local calendar days, including today. Filter by device and agent. The cost tile flags calls with missing prices.
-- **Skills** – rank by calls, turn tokens or known cost. Each skill receives the tokens and known costs of a turn once, regardless of repeated calls in that turn. Several skills on one turn can share those tokens. Hover over a row for the exact count, last use and unpriced turns.
 - **Devices** – every known computer, including ones with no recorded activity in the period, with its name and operating system. Device and agent filters on other tabs do not narrow this comparison.
 - **Themes** – Widetok (blue on navy) and Noir (black / white / gray with low-contrast blue, red and green accents). The choice is remembered in `<data dir>/theme`.
 - **Live data** – a worker scans changed logs at startup and every 60 seconds while the desktop is open. The title bar shows the last successful scan. Use **Scan now** for an immediate refresh. Set `WIDETOK_NO_AUTOSCAN=1` to disable automatic scans. Each scan checks file size and modification time, including SQLite WAL files. A changed file is parsed again and duplicate usage IDs are ignored.
 - **Sessions** – Overview shows the latest six sessions. Open Sessions for pages of 14, search by project, model, agent, device or session ID, and select a row to see token counts, calls, and costs by model. The search matches any turn and keeps the entire session within the selected date range. The CLI report retains the latest 14 rows and includes the total session count.
 
+### Skills
+
+Rank skills by calls, turn tokens or known cost. Each skill receives the tokens and known costs of a turn once, regardless of repeated calls in that turn. Several skills on one turn can share those tokens. Hover over a row for the exact count, last use and unpriced turns.
+
+![Widetok Skills ranked by calls, with columns for turns, tokens, tokens per turn and cost](docs/dashboard/skills.webp)
+
 ## Profile
 
 Open **Profile** for lifetime tokens, the highest daily total, streaks and the longest session span. The span measures the time between the first and last recorded calls in a session. A streak counts consecutive local days with calls and stays current through the day after the last call. Choose **All devices** or a single computer. The profile has its own device selection and uses all history in the local database, including imported usage.
+
+![Widetok Profile with lifetime tokens, streaks, a year of daily activity and three sample projects](docs/dashboard/profile.webp)
 
 Switch between **Daily**, **Weekly** and **Cumulative** for the last 365 days. Hover over a day for its exact token and call counts. Agents and models rank by tokens. Tools and skills rank by calls. Widetok reads skill names from structured tool calls and explicit reads of a skill’s `SKILL.md`. Completed ZCode and OpenCode calls use the matching message metadata. Failed calls with a recorded failure status are excluded for those agents. Calls with no recoverable name are counted separately. A scan can repair earlier attribution from available logs without adding another usage record.
 
