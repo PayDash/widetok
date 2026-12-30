@@ -440,6 +440,8 @@ pub struct ProfileStats {
     pub longest: u32,
     pub current: u32,
     pub span_ms: u64,
+    /// A full year ending on the last selected day for shorter periods.
+    pub history: Vec<DayPoint>,
     pub daily: Vec<DayPoint>,
     pub hourly: Vec<DayPoint>,
     pub agents: Vec<Row>,
@@ -691,11 +693,15 @@ impl Store {
     }
 
     fn active_days_scope(&self) -> Result<Vec<DayPoint>, String> {
+        self.active_days("wt_scope", &[])
+    }
+
+    fn active_days(&self, source: &str, values: &[Value]) -> Result<Vec<DayPoint>, String> {
         let sql = format!(
             "SELECT {LOCAL_DAY}, SUM({TOKEN_SUM}), SUM(cost_micros), COUNT(*)
-             FROM wt_scope GROUP BY 1 ORDER BY 1"
+             FROM {source} GROUP BY 1 ORDER BY 1"
         );
-        query_rows(self, &sql, &[], |r| {
+        query_rows(self, &sql, values, |r| {
             Ok(DayPoint {
                 day: r.get(0)?,
                 tokens: r.get(1)?,
@@ -753,6 +759,22 @@ impl Store {
             let (longest, current) = streaks(&active, window.last)?;
             let peak = active.iter().map(|d| d.tokens).max().unwrap_or_default();
             let daily = calendar_days(window.first, window.days, active);
+            let history = if window.days < 365 {
+                let first = window.last - Days::new(364);
+                let mut values = Vec::new();
+                let where_sql = scope(
+                    "",
+                    &filter,
+                    start_of_day(first)?,
+                    window.from_ms,
+                    &mut values,
+                );
+                let mut earlier = self.active_days(&format!("usage WHERE {where_sql}"), &values)?;
+                earlier.extend(daily.iter().cloned());
+                calendar_days(first, 365, earlier)
+            } else {
+                Vec::new()
+            };
             let span = self
                 .conn()
                 .query_row(
@@ -801,6 +823,7 @@ impl Store {
                 longest,
                 current,
                 span_ms: span,
+                history,
                 hourly,
                 daily,
                 agents,
@@ -1163,6 +1186,9 @@ mod tests {
         );
         let profile = store.profile_period(None, query.period).unwrap();
         assert_eq!(profile.daily.len(), 1);
+        assert_eq!(profile.history.len(), 365);
+        assert_eq!(profile.history.last().unwrap().day, report.to_day);
+        assert_eq!(profile.history.iter().map(|d| d.calls).sum::<u64>(), 2);
         assert_eq!(profile.totals.tokens, report.totals.tokens);
     }
 

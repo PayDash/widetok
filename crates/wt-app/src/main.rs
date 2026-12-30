@@ -321,6 +321,11 @@ impl App {
         }
     }
 
+    fn shows_period(&self) -> bool {
+        !matches!(self.tab, Tab::Sync | Tab::Allowances)
+            && !(self.tab == Tab::Profile && self.profile.preview)
+    }
+
     fn profile_period(&self) -> Option<Period> {
         (!self.profile.lifetime).then_some(self.period)
     }
@@ -1908,7 +1913,7 @@ fn scan_button(s: &App, p: &Pal) -> El {
 /// (Windows) or traffic lights at the leading edge (macOS), so the editable
 /// content is padded clear of `leading`/`trailing`. The band drags the window.
 fn titlebar_el(s: &App, p: &Pal, leading: f32, trailing: f32, narrow: bool) -> El {
-    let show_period = !matches!(s.tab, Tab::Sync | Tab::Allowances);
+    let show_period = s.shows_period();
     let caption = period_caption(s);
     let updated = s
         .scan
@@ -2018,36 +2023,38 @@ struct Entry {
     share: f64,
 }
 
+fn agent_entry(a: &Row, p: &Pal) -> Entry {
+    Entry {
+        name: agent_name(&a.name),
+        mark_id: marks::agent_mark(&a.name),
+        fallback: &ic::AGENTS,
+        tint: agent_tint(&a.name, p),
+        tokens: a.tokens,
+        cost_micros: a.cost_micros,
+        calls: a.calls,
+        share: a.share,
+    }
+}
+
 fn entries_agents(r: &Report, p: &Pal) -> Vec<Entry> {
-    r.agents
-        .iter()
-        .map(|a| Entry {
-            name: agent_name(&a.name),
-            mark_id: marks::agent_mark(&a.name),
-            fallback: &ic::AGENTS,
-            tint: agent_tint(&a.name, p),
-            tokens: a.tokens,
-            cost_micros: a.cost_micros,
-            calls: a.calls,
-            share: a.share,
-        })
-        .collect()
+    r.agents.iter().map(|row| agent_entry(row, p)).collect()
+}
+
+fn model_entry(a: &Row, p: &Pal) -> Entry {
+    Entry {
+        name: a.name.clone(),
+        mark_id: marks::model_mark(&a.name),
+        fallback: &ic::MODELS,
+        tint: p.primary,
+        tokens: a.tokens,
+        cost_micros: a.cost_micros,
+        calls: a.calls,
+        share: a.share,
+    }
 }
 
 fn entries_models(r: &Report, p: &Pal) -> Vec<Entry> {
-    r.models
-        .iter()
-        .map(|a| Entry {
-            name: a.name.clone(),
-            mark_id: marks::model_mark(&a.name),
-            fallback: &ic::MODELS,
-            tint: p.primary,
-            tokens: a.tokens,
-            cost_micros: a.cost_micros,
-            calls: a.calls,
-            share: a.share,
-        })
-        .collect()
+    r.models.iter().map(|row| model_entry(row, p)).collect()
 }
 
 fn entries_projects(r: &Report, p: &Pal) -> Vec<Entry> {
@@ -3613,7 +3620,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .fill(p.bg)
         .child(titlebar_el(s, &p, leading, trailing, narrow))
         .child(hairline(&p))
-        .child(if narrow && !matches!(s.tab, Tab::Sync | Tab::Allowances) {
+        .child(if narrow && s.shows_period() {
             row()
                 .w_full()
                 .px(18.0)
@@ -3793,6 +3800,10 @@ fn main() {
             ("skills", scene_skills),
             ("sessions", scene_sessions),
             ("profile", scene_profile),
+            ("profile-share", |s| {
+                scene_profile(s);
+                s.profile.preview = true;
+            }),
             ("allowances", scene_allowances),
             ("noir-overview", scene_noir_overview),
             ("cost", scene_cost),
@@ -4193,6 +4204,7 @@ mod tests {
         }
         rt.click("profile-cancel");
         rt.frame(0.032);
+        assert!(rt.find("profile-Heatmap").is_some());
         rt.click("profile-Weekly");
         rt.frame(0.048);
         rt.click("profile-Cumulative");
@@ -4201,8 +4213,27 @@ mod tests {
         rt.frame(0.080);
         assert!(rt.find("profile-showcase").is_none());
         assert!(rt.find("profile-all").is_none());
+        assert!(rt.find("profile-copy").is_some());
+        assert!(rt.find("period-day").is_none());
+        rt.click("profile-Heatmap");
+        rt.frame(0.084);
+        assert!(rt.find("profile-share").is_some());
+        assert!(rt.find("profile-avatar").is_some());
+        rt.click("share-identity");
+        rt.frame(0.088);
+        assert!(rt.find("profile-avatar").is_none());
+        assert!(rt.find("profile-identity").is_none());
         let pixels = rt.capture_subtree_pixels("profile-share").unwrap();
         assert!(pixels.to_png().unwrap().starts_with(b"\x89PNG"));
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.click("profile-copy");
+        rt.frame(0.090);
+        rt.frame(0.092);
+        let content = clipboard.content().expect("copied share card");
+        let image = content.image().expect("PNG on clipboard");
+        assert_eq!(image.size(), pixels.size());
+        assert!(content.text().is_empty());
         rt.click("share-activity");
         rt.frame(0.096);
         let compact = rt.capture_subtree_pixels("profile-share").unwrap();

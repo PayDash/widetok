@@ -3,7 +3,7 @@ mod showcase;
 
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rune::FileDialogOptions;
+use rune::{ClipboardContent, ClipboardImage, FileDialogOptions, SubtreeCaptureOptions};
 use serde::{Deserialize, Serialize};
 use sync_ui::{sync_field, sync_ghost_button as ghost, sync_primary_button as primary};
 use wt_store::report::ProfileStats;
@@ -110,6 +110,7 @@ fn save(path: &Path, id: &Identity, fields: &[&str]) -> Result<(), String> {
 #[derive(Default, Clone, Copy, PartialEq)]
 enum Chart {
     #[default]
+    Heatmap,
     Daily,
     Weekly,
     Cumulative,
@@ -128,10 +129,11 @@ pub(super) struct Profile {
     draft: Option<Draft>,
     project: Option<showcase::Draft>,
     chart: Chart,
-    preview: bool,
+    pub(super) preview: bool,
     hide_records: bool,
     hide_activity: bool,
     hide_bio: bool,
+    hide_identity: bool,
     message: String,
 }
 
@@ -142,6 +144,7 @@ impl Profile {
         self.stats = None;
         self.loading_since = None;
         self.preview = false;
+        self.chart = Chart::Heatmap;
     }
 
     pub fn load(marks: &Marks) -> Self {
@@ -365,7 +368,10 @@ fn editor(s: &App, draft: &Draft, p: &Pal) -> El {
 fn header(s: &App, stats: &ProfileStats, p: &Pal) -> El {
     let profile = &s.profile;
     let id = &profile.identity;
-    let name = if id.nickname.is_empty() {
+    let anonymous = profile.preview && profile.hide_identity;
+    let name = if anonymous {
+        "Token usage"
+    } else if id.nickname.is_empty() {
         "Your profile"
     } else {
         &id.nickname
@@ -376,7 +382,10 @@ fn header(s: &App, stats: &ProfileStats, p: &Pal) -> El {
             .color(p.text)
             .wrap(),
     );
-    if !id.username.is_empty() {
+    if !anonymous {
+        details = details.key("profile-identity");
+    }
+    if !anonymous && !id.username.is_empty() {
         details = details.child(
             text(format!("@{}", id.username))
                 .font(st_name())
@@ -384,14 +393,18 @@ fn header(s: &App, stats: &ProfileStats, p: &Pal) -> El {
                 .wrap(),
         );
     }
-    if !id.bio.is_empty() && !(profile.preview && profile.hide_bio) {
+    if !anonymous && !id.bio.is_empty() && !(profile.preview && profile.hide_bio) {
         details = details.child(text(&id.bio).font(st_name()).color(p.text_secondary).wrap());
     }
     row()
         .w_full()
         .items_center()
         .gap(16.0)
-        .child(photo(s, profile.avatar.as_ref(), p))
+        .child(if anonymous {
+            el()
+        } else {
+            photo(s, profile.avatar.as_ref(), p).key("profile-avatar")
+        })
         .child(details)
         .child(
             col()
@@ -401,14 +414,17 @@ fn header(s: &App, stats: &ProfileStats, p: &Pal) -> El {
                     if profile.lifetime {
                         "LIFETIME TOKENS"
                     } else {
-                        "PERIOD TOKENS"
+                        "TOTAL TOKENS"
                     },
                     p,
                 ))
                 .child(
                     text(fmt_tokens(stats.totals.tokens))
                         .font(st_hero())
-                        .color(p.text)
+                        .text_gradient(Gradient::linear(
+                            PI,
+                            [(0.0, p.text), (0.65, p.text), (1.0, p.primary_hi)],
+                        ))
                         .single_line(),
                 )
                 .child(
@@ -480,13 +496,21 @@ fn records(stats: &ProfileStats, p: &Pal) -> El {
     strip
 }
 
+fn chart_days(stats: &ProfileStats, chart: Chart) -> &[DayPoint] {
+    if chart == Chart::Heatmap && !stats.history.is_empty() {
+        &stats.history
+    } else {
+        &stats.daily
+    }
+}
+
 fn chart_view(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
-    let days = &stats.daily;
-    if !stats.hourly.is_empty() {
+    let days = chart_days(stats, chart);
+    if chart != Chart::Heatmap && !stats.hourly.is_empty() {
         let hours: Vec<_> = stats.hourly.chunks(1).collect();
         return bars(&hours, chart == Chart::Cumulative, p);
     }
-    if days.len() <= 7 && chart != Chart::Weekly {
+    if chart == Chart::Daily || (days.len() <= 7 && chart == Chart::Cumulative) {
         let points: Vec<_> = days.chunks(1).collect();
         return bars(&points, chart == Chart::Cumulative, p);
     }
@@ -497,7 +521,7 @@ fn chart_view(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
     let mut months = row()
         .w_full()
         .gap(3.0)
-        .pl(if chart == Chart::Daily { 34.0 } else { 0.0 });
+        .pl(if chart == Chart::Heatmap { 34.0 } else { 0.0 });
     let mut weeks = Vec::new();
     let mut start = 0;
     while start < days.len() {
@@ -519,7 +543,7 @@ fn chart_view(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
         weeks.push(week);
         start = end;
     }
-    let plot = if chart == Chart::Daily {
+    let plot = if chart == Chart::Heatmap {
         heatmap(&weeks, offset, p)
     } else {
         bars(&weeks, chart == Chart::Cumulative, p)
@@ -620,17 +644,10 @@ fn bars(weeks: &[&[DayPoint]], cumulative: bool, p: &Pal) -> El {
     bars
 }
 
-fn activity(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
-    let days = &stats.daily;
-    let chart = if chart == Chart::Weekly && days.len() <= 7 {
-        Chart::Daily
-    } else {
-        chart
-    };
-    let total = days.iter().map(|d| d.tokens).sum::<u64>();
-    let active = days.iter().filter(|d| d.calls > 0).count();
+fn chart_controls(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
     let mut controls = row().items_center().gap(4.0);
     for (name, mode) in [
+        ("Heatmap", Chart::Heatmap),
         (
             if stats.hourly.is_empty() {
                 "Daily"
@@ -642,7 +659,9 @@ fn activity(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
         ("Weekly", Chart::Weekly),
         ("Cumulative", Chart::Cumulative),
     ] {
-        if mode == Chart::Weekly && days.len() <= 7 {
+        if (mode == Chart::Weekly && stats.daily.len() <= 7)
+            || (mode == Chart::Daily && stats.daily.len() > 62)
+        {
             continue;
         }
         controls = controls.child(filter_chip(
@@ -654,11 +673,30 @@ fn activity(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
             p,
         ));
     }
-    let range = days
-        .first()
+    controls
+}
+
+fn chart_range(days: &[DayPoint]) -> String {
+    days.first()
         .zip(days.last())
         .map(|(a, b)| friendly_range(&a.day, &b.day))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn activity_summary(days: &[DayPoint]) -> String {
+    let total = days.iter().map(|d| d.tokens).sum::<u64>();
+    let active = days.iter().filter(|d| d.calls > 0).count();
+    format!(
+        "{} tokens  ·  {active} active {}",
+        fmt_int(total),
+        if active == 1 { "day" } else { "days" }
+    )
+}
+
+fn activity(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
+    let days = chart_days(stats, chart);
+
+    let range = chart_range(days);
     card("profile-activity", p.primary, p)
         .child(
             row()
@@ -666,8 +704,19 @@ fn activity(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
                 .items_center()
                 .gap(8.0)
                 .flex_wrap()
-                .child(card_header("Token activity", &range, p).grow(1.0))
-                .child(controls),
+                .child(
+                    card_header(
+                        if chart == Chart::Heatmap {
+                            "Activity heatmap"
+                        } else {
+                            "Token activity"
+                        },
+                        &range,
+                        p,
+                    )
+                    .grow(1.0),
+                )
+                .child(chart_controls(stats, chart, p)),
         )
         .child(chart_view(stats, chart, p))
         .child(
@@ -676,13 +725,9 @@ fn activity(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
                 .items_center()
                 .gap(10.0)
                 .child(
-                    text(format!(
-                        "{} tokens  ·  {active} active {}",
-                        fmt_int(total),
-                        if active == 1 { "day" } else { "days" }
-                    ))
-                    .font(st_caption())
-                    .color(p.text_secondary),
+                    text(activity_summary(days))
+                        .font(st_caption())
+                        .color(p.text_secondary),
                 )
                 .child(el().grow(1.0))
                 .child(
@@ -693,8 +738,9 @@ fn activity(stats: &ProfileStats, chart: Chart, p: &Pal) -> El {
         )
 }
 
-fn export(_: &mut App, tx: &mut Tx) {
-    tx.capture_subtree("profile-share", |s: &mut App, result, tx| {
+fn export(tx: &mut Tx, copy: bool) {
+    let options = SubtreeCaptureOptions::new().scale(2.0);
+    tx.capture_subtree_with("profile-share", options, move |s: &mut App, result, tx| {
         let png = match result.and_then(|pixels| pixels.to_png().map_err(|e| e.to_string())) {
             Ok(png) => png,
             Err(e) => {
@@ -702,6 +748,22 @@ fn export(_: &mut App, tx: &mut Tx) {
                 return;
             }
         };
+        if copy {
+            let Some(image) = ClipboardImage::from_png(png) else {
+                s.profile.message = "Could not prepare the image for copying.".into();
+                return;
+            };
+            tx.copy_rich_then(
+                ClipboardContent::default().with_image(image),
+                |s: &mut App, result, _| {
+                    s.profile.message = match result {
+                        Ok(()) => "Profile image copied.".into(),
+                        Err(e) => e.to_string(),
+                    };
+                },
+            );
+            return;
+        }
         let mut options = FileDialogOptions::new().filter("PNG image", &["png"]);
         options.file_name = Some("Widetok profile.png".into());
         tx.save_file(options, move |s: &mut App, result, _| {
@@ -719,8 +781,15 @@ fn export(_: &mut App, tx: &mut Tx) {
 
 fn preview(s: &App, stats: &ProfileStats, p: &Pal) -> El {
     let profile = &s.profile;
-    let mut options = row().gap(6.0).items_center().flex_wrap();
-    if !profile.identity.bio.is_empty() {
+    let mut options = row().gap(6.0).items_center().flex_wrap().child(filter_chip(
+        "share-identity".into(),
+        "Identity".into(),
+        !profile.hide_identity,
+        p.primary,
+        |s, _| s.profile.hide_identity = !s.profile.hide_identity,
+        p,
+    ));
+    if !profile.hide_identity && !profile.identity.bio.is_empty() {
         options = options.child(filter_chip(
             "share-bio".into(),
             "Bio".into(),
@@ -747,33 +816,91 @@ fn preview(s: &App, stats: &ProfileStats, p: &Pal) -> El {
             |s, _| s.profile.hide_activity = !s.profile.hide_activity,
             p,
         ));
+    let period = if profile.lifetime {
+        "Lifetime".into()
+    } else {
+        chart_range(&stats.daily)
+    };
     let mut image = col()
         .key("profile-share")
         .w_full()
-        .padding(26.0)
-        .gap(20.0)
-        .fill(p.card)
+        .max_w(920.0)
+        .padding(22.0)
+        .gap(14.0)
+        .fill(p.bg)
         .linear_gradient(PI, [(0.0, p.card), (1.0, p.bg)])
+        .radial_gradient(
+            [0.0, 0.0],
+            540.0,
+            [
+                (0.0, p.primary.alpha(0.24)),
+                (0.6, p.primary.alpha(0.06)),
+                (1.0, p.primary.alpha(0.0)),
+            ],
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(logo_el(s, 22.0, p))
+                        .child(
+                            text("Widetok")
+                                .font(TextStyle::new(14.0, 650.0))
+                                .color(p.text),
+                        ),
+                )
+                .child(text(period).font(st_name()).color(p.text_secondary)),
+        )
         .child(header(s, stats, p));
     if !profile.hide_records {
         image = image.child(records(stats, p));
     }
     if !profile.hide_activity {
+        let days = chart_days(stats, profile.chart);
+        let is_heatmap = profile.chart == Chart::Heatmap;
         image = image
             .child(hairline(p))
-            .child(section_label("TOKEN ACTIVITY", p))
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(section_label(
+                        if is_heatmap {
+                            "ACTIVITY HEATMAP"
+                        } else {
+                            "TOKEN ACTIVITY"
+                        },
+                        p,
+                    ))
+                    .child(el().grow(1.0))
+                    .child(if is_heatmap {
+                        text(activity_summary(days))
+                            .font(st_caption())
+                            .color(p.text_secondary)
+                    } else {
+                        el()
+                    })
+                    .child(if is_heatmap || profile.lifetime {
+                        text(chart_range(days))
+                            .font(st_caption())
+                            .color(p.text_secondary)
+                    } else {
+                        el()
+                    }),
+            )
             .child(chart_view(stats, profile.chart, p));
     }
-    image = image.child(
-        row()
-            .items_center()
-            .gap(8.0)
-            .child(logo_el(s, 20.0, p))
-            .child(text("Widetok").font(st_name()).color(p.text_secondary)),
-    );
     col()
         .w_full()
-        .gap(16.0)
+        .items_center()
+        .gap(10.0)
         .child(
             row()
                 .w_full()
@@ -792,47 +919,99 @@ fn preview(s: &App, stats: &ProfileStats, p: &Pal) -> El {
                 ))
                 .child(options)
                 .child(el().grow(1.0))
-                .child(primary("profile-export", "Save PNG", export, p)),
+                .child(ghost(
+                    "profile-copy",
+                    "Copy image",
+                    p.text,
+                    |_, tx| export(tx, true),
+                    p,
+                ))
+                .child(primary(
+                    "profile-export",
+                    "Save PNG",
+                    |_, tx| export(tx, false),
+                    p,
+                )),
         )
+        .child(if profile.hide_activity {
+            el()
+        } else {
+            chart_controls(stats, profile.chart, p)
+        })
         .child(image)
 }
 
-fn insights(title: &'static str, rows: impl Iterator<Item = (String, String)>, p: &Pal) -> El {
-    let mut body = card(title, p.primary, p)
+fn insights(
+    title: &'static str,
+    tint: Color,
+    rows: impl Iterator<Item = (El, String, String, f64)>,
+    p: &Pal,
+) -> El {
+    let mut body = card(title, tint, p)
         .grow(1.0)
         .min_w(0.0)
-        .gap(10.0)
+        .gap(12.0)
         .child(text(title).font(st_card_title()).color(p.text));
     let mut rows = rows.take(5).peekable();
     if rows.peek().is_none() {
-        body = body.child(empty_note("No recorded activity", p));
+        return body.child(empty_note("No recorded activity", p));
     }
-    for (label, value) in rows {
+    for (mark, label, value, share) in rows {
         body = body.child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    text(&label)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .font(st_name())
-                        .color(p.text_secondary)
-                        .truncate()
-                        .help_when_truncated(label),
-                )
-                .child(
-                    text(value)
-                        .font(st_num())
-                        .color(p.text)
-                        .w(78.0)
-                        .align(Align::End)
-                        .single_line(),
-                ),
+            row().w_full().items_center().gap(11.0).child(mark).child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .gap(8.0)
+                            .child(
+                                text(&label)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .font(st_name())
+                                    .color(p.text)
+                                    .truncate()
+                                    .help_when_truncated(label),
+                            )
+                            .child(
+                                text(value)
+                                    .font(st_num())
+                                    .color(p.text_secondary)
+                                    .single_line(),
+                            ),
+                    )
+                    .child(flex_bar(share, tint, p, 4.0)),
+            ),
         );
     }
     body
+}
+
+fn call_insights(
+    title: &'static str,
+    rows: &[(String, u64)],
+    icon: &'static Icon,
+    tint: Color,
+    p: &Pal,
+) -> El {
+    let peak = rows.iter().map(|(_, n)| *n).max().unwrap_or(0).max(1);
+    insights(
+        title,
+        tint,
+        rows.iter().map(|(name, calls)| {
+            (
+                icon_tile(icon, tint, 30.0),
+                name.clone(),
+                fmt_int(*calls),
+                *calls as f64 / peak as f64,
+            )
+        }),
+        p,
+    )
 }
 
 fn select_device(s: &mut App, device: Option<String>) {
@@ -940,34 +1119,26 @@ fn toolbar(s: &App, p: &Pal) -> El {
         })
 }
 
-fn dashboard(s: &App, stats: &ProfileStats, p: &Pal, narrow: bool) -> El {
+fn dashboard(s: &App, stats: &ProfileStats, p: &Pal) -> El {
     let profile = &s.profile;
+    let token_row = |entry: Entry| {
+        let mark = mark_tile(s.marks.get(entry.mark_id), &entry.name, entry.tint, 30.0, p);
+        (mark, entry.name, fmt_tokens(entry.tokens), entry.share)
+    };
     let agents = insights(
         "Top agents",
-        stats
-            .agents
-            .iter()
-            .map(|r| (agent_name(&r.name), fmt_tokens(r.tokens))),
+        p.violet,
+        stats.agents.iter().map(|r| token_row(agent_entry(r, p))),
         p,
     );
     let models = insights(
         "Top models",
-        stats
-            .models
-            .iter()
-            .map(|r| (r.name.clone(), fmt_tokens(r.tokens))),
+        p.primary,
+        stats.models.iter().map(|r| token_row(model_entry(r, p))),
         p,
     );
-    let tools = insights(
-        "Top tools",
-        stats.tools.iter().map(|(k, n)| (k.clone(), fmt_int(*n))),
-        p,
-    );
-    let skills = insights(
-        "Top skills",
-        stats.skills.iter().map(|(k, n)| (k.clone(), fmt_int(*n))),
-        p,
-    );
+    let tools = call_insights("Top tools", &stats.tools, &ic::TOOLS, p.warning, p);
+    let skills = call_insights("Top skills", &stats.skills, &ic::SKILL, p.cyan, p);
     let skills = skills.child(filter_chip(
         "profile-skills".into(),
         "View skills".into(),
@@ -986,21 +1157,10 @@ fn dashboard(s: &App, stats: &ProfileStats, p: &Pal, narrow: bool) -> El {
     } else {
         skills
     };
-    let lists = if narrow {
-        col()
-            .gap(14.0)
-            .child(row().gap(14.0).items_stretch().child(agents).child(models))
-            .child(row().gap(14.0).items_stretch().child(tools).child(skills))
-    } else {
-        row()
-            .w_full()
-            .items_stretch()
-            .gap(14.0)
-            .child(agents)
-            .child(models)
-            .child(tools)
-            .child(skills)
-    };
+    let lists = col()
+        .gap(14.0)
+        .child(row().gap(14.0).items_stretch().child(agents).child(models))
+        .child(row().gap(14.0).items_stretch().child(tools).child(skills));
     col()
         .w_full()
         .gap(16.0)
@@ -1024,7 +1184,7 @@ pub(super) fn view(s: &App, p: &Pal, narrow: bool) -> El {
             showcase::editor(profile.project.as_ref().unwrap(), s.sync.is_some(), p)
         }
         (_, Some(Ok(stats))) if profile.preview => preview(s, stats, p),
-        (_, Some(Ok(stats))) => dashboard(s, stats, p, narrow),
+        (_, Some(Ok(stats))) => dashboard(s, stats, p),
         (_, Some(Err(e))) => col().gap(16.0).child(toolbar(s, p)).child(empty_note(e, p)),
         _ => col()
             .gap(16.0)

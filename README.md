@@ -76,13 +76,15 @@ Rank skills by calls, turn tokens or known cost. Each skill receives the tokens 
 
 Open **Profile** for the selected period’s tokens, the highest daily total, streaks and the longest session span. The span measures the time between the first and last recorded calls in a session. A streak counts consecutive local days with calls and stays current through the day after the last call. Choose **All devices** or a single computer. Select **Lifetime** to see totals for all history in the local database, including imported usage. The lifetime chart covers the last 365 days.
 
-![Widetok Profile with daily tokens, streaks and hourly activity](docs/dashboard/profile.webp)
+![Widetok Profile with a year of activity, agent and model logos, and ranked tools and skills](docs/dashboard/profile.webp)
 
-Switch between **Daily**, **Weekly** and **Cumulative** views for longer ranges. A single day shows hourly usage. Hover over a point for its token count. Agents and models rank by tokens. Tools and skills rank by calls. Widetok reads skill names from structured tool calls and explicit reads of a skill’s `SKILL.md`. Completed ZCode and OpenCode calls use the matching message metadata. Failed calls with a recorded failure status are excluded for those agents. Calls with no recoverable name are counted separately. A scan can repair earlier attribution from available logs without adding another usage record.
+The **Heatmap** shows a year of activity ending on the last day of the selected period. Hover over a square for tokens and calls. The other charts use the selected period. Choose **Hourly** for a day, **Daily** for a week or month, **Weekly** for longer periods or **Cumulative** for a running total. Agents and models rank by tokens. Tools and skills rank by calls. Widetok reads skill names from structured tool calls and explicit reads of a skill’s `SKILL.md`. Completed ZCode and OpenCode calls use the matching message metadata. Failed calls with a recorded failure status are excluded for those agents. Calls with no recoverable name are counted separately. A scan can repair earlier attribution from available logs without adding another usage record.
 
 Use **Edit profile** to set your nickname, username, bio, HTTPS link and photo. In **Showcase**, choose a suggested project or **Add project** to create a card. Each of the three cards can have its own picture, name, bio and GitHub repository. Enter a GitHub URL or `owner/repo`, or leave the field blank to hide the link. Choose **Edit** on a card to change or remove it. Photos and project pictures accept PNG, JPEG and WebP up to 5 MB. These settings live in `<data dir>/profile.json`. Paired computers exchange the profile, avatar and Showcase through the same encrypted vault as usage. Install the updated app on each computer. Each field syncs independently, with the latest edit winning when both computers change the same field. Showcase cards sync as a single list. Removing a photo or project also syncs. Leaving a vault preserves the local profile.
 
-**Preview & share** lets you hide the bio, records or activity before saving a PNG. The preview includes your identity and the displayed token total. Project names, links, device names, costs, subscription details and usage rankings stay outside the export.
+**Preview & share** lets you choose a chart, copy the card directly or save a PNG at twice the preview resolution. Turn off **Identity** to hide your avatar, nickname, username and bio. You can also hide the bio, records or activity separately. Project names, links, device names, costs, subscription details and usage rankings stay outside the export.
+
+![Profile share preview with sample data, a heatmap and Copy image and Save PNG controls](docs/dashboard/profile-share.webp)
 
 ## Subscription allowances
 
@@ -176,7 +178,7 @@ cargo run -p wt-app -- --snap target/ui-widetok.png
 cargo run -p wt-app -- --scene noir --snap target/ui-noir.png
 ```
 
-Scenes include `yesterday`, `week`, `month`, `noir`, `noir-overview`, `cost`, `agents`, `models`, `projects`, `devices`, `tools`, `skills`, `sessions`, `profile`, `allowances`, `year`, `sync`, `sync-on`, and `sync-telegram`.
+Scenes include `yesterday`, `week`, `month`, `noir`, `noir-overview`, `cost`, `agents`, `models`, `projects`, `devices`, `tools`, `skills`, `sessions`, `profile`, `profile-share`, `allowances`, `year`, `sync`, `sync-on`, and `sync-telegram`.
 
 ## Agents and attribution
 
