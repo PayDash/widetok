@@ -1,6 +1,8 @@
 # Widetok
 
-Local AI token and cost tracker in pure Rust: CLI + a Rune-native desktop dashboard. No JavaScript, no Electron, no web UI.
+Widetok tracks AI token usage and estimated costs across your Mac and Windows computers. It reads local agent logs and stores your history in SQLite. Use the Rust desktop dashboard or CLI to see which models, projects and skills account for your usage.
+
+[Run locally](#run) · [Dashboard](#dashboard) · [Profile](#profile) · [Subscription allowances](#subscription-allowances) · [Telegram setup](#telegram-setup) · [Supported agents](#agents-and-attribution)
 
 ## Run
 
@@ -62,15 +64,68 @@ Widetok keeps local usage in SQLite. Sync exchanges encrypted usage, profile and
 
 ### Telegram setup
 
-**Already connected on one computer?** Skip to step 4. Create the bot and channel only once.
+Create **one bot and one private channel** for all your computers. If one computer is already connected, go straight to [pairing](#4-pair-another-computer).
 
-1. **Get a bot token.** Open **Sync → Use Telegram instead** on the first computer. Click **Open @BotFather** or visit [BotFather](https://t.me/BotFather). Send `/newbot`, choose a display name, then choose a unique username ending in `bot`. Paste the full token from the reply into **Bot token**, including the colon. For an existing bot, open `/mybots` and choose its **API Token**.
-2. **Make a private channel.** In Telegram, choose **New Channel**, name it and select **Private**. Open the channel name, then **Edit** or **Manage Channel → Administrators → Add Admin**. Search for the bot by its @username. Enable **Post Messages** and **Edit Messages**, then save. Start with no pinned messages.
-3. **Copy a message link.** Post a short message inside the channel. Right-click the post on desktop or press and hold it on mobile, then select **Copy Message Link**. Paste the entire link into Widetok. For example, `https://t.me/c/1234567890/2` resolves to `-1001234567890`. A negative channel ID also works. Invite links beginning with `t.me/+` are for joining a channel. Choose **Connect Telegram**. Widetok checks the bot and permissions, then posts and pins its file index.
-4. **Pair another computer.** On the connected computer, select **Sync → Show pairing code → Copy**. On the other computer, choose **Sync → Use Telegram instead**, paste the code at the top and select **Join with code**. Keep the token and pairing code private. The code contains the bot token and vault key.
-5. **Check the transfer.** Keep Widetok open during the first upload. The estimate and retry countdown appear in Sync. The app automatically retries after Telegram's requested wait and checks for changes every 15 seconds while idle. Compare the vault IDs in Sync and check **Devices** for both computers.
+#### 1. Create your bot
 
-**Troubleshooting.** A missing channel usually means the bot is absent from the Administrators list or the link points to the wrong place. If Widetok reports a pin, use the original computer's pairing code or start with a fresh channel. Keep the Widetok index pinned and other messages unpinned. If updates appear missing, choose **Scan now** on the source computer and **Sync now** on the other one. Check the selected period and device filter. Widetok keeps local upload receipts and restores missing index entries after concurrent edits.
+On your first computer, open **Sync → Use Telegram instead**. Click **Open @BotFather** or open [@BotFather](https://t.me/BotFather) in Telegram. Send `/newbot`. If you already have a bot, send `/mybots`, select it and open **API Token**.
+
+<img src="docs/telegram/newbot.png" width="300" alt="BotFather commands to create a bot or manage an existing one">
+
+For a new bot, enter a display name, then a unique username ending in `bot`. If Telegram says the username is taken, try another. You'll use this username to add the bot to your channel.
+
+<img src="docs/telegram/bot-username.png" width="580" alt="BotFather asks for a username ending in bot">
+
+Copy the full token from BotFather's reply, including the colon, and paste it into **Bot token** in Widetok. Keep it private. Anyone with the token can control the bot.
+
+![Widetok's Open @BotFather button and empty token field](docs/telegram/token.png)
+
+#### 2. Create a private channel and add the bot
+
+1. In Telegram, choose **New Channel**, give it a name and select **Private**. Leave it free of pinned messages.
+2. Open the channel name and choose **Edit** or **Manage Channel**. Check that **Channel Type** says **Private**.
+
+   <img src="docs/telegram/edit.png" width="90" alt="Edit button in the top right of Telegram">
+
+   If you see **Group Type**, you created a group. Go back to **New Channel**. Widetok requires a channel even when the group is private.
+
+   <img src="docs/telegram/group-type.png" width="600" alt="Group Type set to Private identifies a group that Widetok cannot use">
+
+3. Open **Administrators → Add Admin** and search for your bot by its @username. Select the bot, enable **Post Messages** and **Edit Messages**, then save. These permissions let Widetok publish and pin its file index.
+
+   If the screen asks what group members can do, you're in the group permissions menu. Return to your channel and open the bot's entry under **Administrators**.
+
+   <img src="docs/telegram/group-permissions.png" width="600" alt="Group member permissions with Send Messages and Pin Messages toggles">
+
+#### 3. Connect the first computer
+
+Post a short message such as `Widetok setup` in the channel. Right-click the post on desktop or press and hold it on mobile, then choose **Copy Message Link**.
+
+Paste the entire link into **Channel message link or ID** in Widetok. The app extracts the ID for you. For example, `https://t.me/c/1234567890/2` gives `-1001234567890`. You can paste the negative ID directly if you already have it. If your link starts with `t.me/+`, copy the link from the post itself.
+
+![Widetok's channel link field with an example ID and the Connect Telegram button](docs/telegram/connect.png)
+
+Click **Connect Telegram**. Widetok checks the bot's permissions, then posts and pins the index. Keep that index pinned.
+
+#### 4. Pair another computer
+
+On the connected computer, choose **Sync → Show pairing code → Copy**. The code contains the bot token and vault key. Share it only with your own devices.
+
+On the other computer, open **Sync → Use Telegram instead**, paste the code into the top field and choose **Join with code**.
+
+![Empty pairing code field and Join with code button in Widetok](docs/telegram/pair.png)
+
+#### 5. Check the transfer
+
+Keep both apps open for the first transfer. **Sync** shows the estimated upload time and any Telegram retry countdown. Widetok resumes automatically after the wait and checks for changes every 15 seconds while idle. Compare the vault IDs in **Sync** and look for both computers in **Devices**.
+
+| If you see… | What to check |
+| --- | --- |
+| Channel missing | Confirm the bot appears under **Administrators** and copy a fresh post link from that channel. |
+| A pinned message | If Widetok already created the index, use the original computer's pairing code. For a new setup, choose a fresh channel with no pins. |
+| Missing usage | Run **Scan now** on the source computer, then **Sync now** on the other one. Check the period and device filters. |
+
+Widetok keeps local upload receipts and restores missing index entries after concurrent edits.
 
 See [Telegram's bot tutorial](https://core.telegram.org/bots/tutorial), [channel message links](https://core.telegram.org/api/links#message-links) and [administrator permissions](https://core.telegram.org/bots/api#chatmemberadministrator).
 
