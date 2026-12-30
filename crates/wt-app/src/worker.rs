@@ -18,8 +18,12 @@ fn sync_deadline(progress: Option<TelegramProgress>) -> Instant {
         }
 }
 
-fn deliver_allowances(store: &Store, out: &Sender<Msg>, slot: &WakeSlot) {
-    deliver(out, slot, Msg::Allowances(store.allowances()));
+fn deliver_allowances(out: &Sender<Msg>, slot: &WakeSlot) {
+    deliver(
+        out,
+        slot,
+        Msg::Allowances(wt_store::allowance::latest_allowance()),
+    );
 }
 
 fn deliver(out: &Sender<Msg>, slot: &WakeSlot, msg: Msg) {
@@ -143,7 +147,7 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                         deliver(&out, &slot, Msg::Synced(Box::new(update)));
                         if refresh && let Ok(report) = s.report_query(&last_query) {
                             deliver(&out, &slot, Msg::Loaded(Box::new(report)));
-                            deliver_allowances(s, &out, &slot);
+                            deliver_allowances(&out, &slot);
                         }
                     }
                     continue;
@@ -187,18 +191,11 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                     },
                 );
             }
-            Job::SavePlan { agent, plan } => {
-                let result = ensure_store(&mut store, &db).and_then(|store| {
-                    store.save_plan(&agent, plan.as_ref())?;
-                    store.allowances()
-                });
-                deliver(&out, &slot, Msg::Allowances(result));
-            }
             Job::Load { query } => {
                 last_query = query.clone();
                 let res = ensure_store(&mut store, &db).and_then(|s| {
                     if !autoscan {
-                        deliver_allowances(s, &out, &slot);
+                        deliver_allowances(&out, &slot);
                     }
                     s.report_query(&query)
                 });
@@ -225,7 +222,7 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                             completed_ms: last_successful_scan,
                         }),
                     );
-                    deliver_allowances(s, &out, &slot);
+                    deliver_allowances(&out, &slot);
                     let synced = config.clone().map(|cfg| (cfg.clone(), exchange(s, &cfg)));
                     let report = s.report_query(&query)?;
                     Ok((synced, report))
@@ -318,7 +315,7 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                 deliver(&out, &slot, Msg::Synced(Box::new(update)));
                 if reload {
                     let res = ensure_store(&mut store, &db).and_then(|s| {
-                        deliver_allowances(s, &out, &slot);
+                        deliver_allowances(&out, &slot);
                         s.report_query(&query)
                     });
                     match res {

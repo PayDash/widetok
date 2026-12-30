@@ -1172,7 +1172,7 @@ fn dashboard(s: &App, stats: &ProfileStats, p: &Pal) -> El {
                 .child(records(stats, p)),
         )
         .child(activity(stats, profile.chart, p))
-        .child(showcase::view(profile, stats, p).disabled(profile.loading_since.is_some()))
+        .child(showcase::view(profile, p).disabled(profile.loading_since.is_some()))
         .child(lists)
 }
 

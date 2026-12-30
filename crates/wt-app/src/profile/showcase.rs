@@ -362,7 +362,7 @@ fn item(project: &Project, index: usize, single: bool, p: &Pal) -> El {
         .child(details)
 }
 
-pub(super) fn view(profile: &Profile, stats: &ProfileStats, p: &Pal) -> El {
+pub(super) fn view(profile: &Profile, p: &Pal) -> El {
     let id = &profile.identity;
     let mut header = row()
         .w_full()
@@ -406,32 +406,6 @@ pub(super) fn view(profile: &Profile, stats: &ProfileStats, p: &Pal) -> El {
             tiles = tiles.child(item(project, index, id.projects.len() == 1, p));
         }
         body = body.child(tiles);
-    }
-    if id.projects.len() < 3 {
-        let candidates = stats
-            .projects
-            .iter()
-            .filter(|r| {
-                r.name != "no project"
-                    && !id.projects.iter().any(|project| project.source == r.name)
-            })
-            .take(5);
-        let mut options = row().gap(6.0).items_center().flex_wrap();
-        for entry in candidates {
-            let name = entry.name.clone();
-            options = options.child(filter_chip(
-                format!("pin-{name}"),
-                format!("+ {name}"),
-                false,
-                p.primary,
-                move |s, _| {
-                    s.profile.project = Some(Draft::edit(None, &Project::named(&name)));
-                    s.profile.message.clear();
-                },
-                p,
-            ));
-        }
-        body = body.child(options);
     }
     body
 }

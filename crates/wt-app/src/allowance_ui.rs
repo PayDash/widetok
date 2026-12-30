@@ -1,58 +1,37 @@
 use super::*;
-use sync_ui::{sync_field, sync_ghost_button, sync_primary_button};
 use wt_store::allowance::LimitWindow;
 
-const AGENTS: [&str; 6] = ["codex", "claude-code", "opencode", "zcode", "omp", "pi"];
+fn subscription_prices(plan: &str) -> Option<(String, String)> {
+    // Codex reports the plan, not the invoice. Only use unambiguous USD list prices.
+    let cents: u64 = match plan {
+        "free" => 0,
+        "plus" => 2_000,
+        "pro_100" => 10_000,
+        "pro_200" => 20_000,
+        "pro_500" => 50_000,
+        _ => return None,
+    };
+    Some(price_labels(cents))
+}
 
-impl App {
-    pub(super) fn select_plan(&mut self, agent: &str) {
-        self.allowance_agent = agent.to_string();
-        self.allowance_error = None;
-        let plan = self
-            .allowances
-            .counters
-            .iter()
-            .find(|c| c.agent == agent)
-            .and_then(|c| c.plan.as_ref());
-        self.allowance_day = TextEdit::new(plan.map_or(1, |p| p.reset_day).to_string());
-        self.allowance_cap = TextEdit::new(
-            plan.and_then(|p| p.cap)
-                .map(|cap| cap.to_string())
-                .unwrap_or_default(),
-        );
-    }
+fn price_labels(cents: u64) -> (String, String) {
+    let monthly = if cents.is_multiple_of(100) {
+        format!("${}", fmt_int(cents / 100))
+    } else {
+        fmt_usd((cents * 10_000) as i64)
+    };
+    let yearly = format!("${}", fmt_int((cents * 12).div_ceil(100)));
+    (monthly, yearly)
+}
 
-    pub(super) fn save_plan(&mut self, remove: bool) {
-        let agent = self.allowance_agent.clone();
-        self.allowance_error = None;
-        let plan = if remove {
-            None
-        } else {
-            let Ok(reset_day @ 1..=31) = self.allowance_day.text.trim().parse::<u32>() else {
-                self.allowance_error = Some("Enter a renewal day from 1 to 31.".into());
-                return;
-            };
-            let cap = self.allowance_cap.text.trim().replace(',', "");
-            let cap = if cap.is_empty() {
-                None
-            } else {
-                let Ok(n @ 1..) = cap.parse::<u64>() else {
-                    self.allowance_error =
-                        Some("Enter a positive whole number of tokens, or leave it blank.".into());
-                    return;
-                };
-                Some(n)
-            };
-            Some(Plan {
-                agent: agent.clone(),
-                reset_day,
-                cap,
-            })
-        };
-        if self.jobs.send(Job::SavePlan { agent, plan }).is_err() {
-            self.allowance_error = Some("The background worker stopped.".into());
-        }
-    }
+fn price_tile(key: &'static str, title: &str, value: String, p: &Pal) -> El {
+    col()
+        .key(key)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .child(text(title).font(st_name()).color(p.text_secondary))
+        .child(text(value).font(st_big()).color(p.text).single_line())
 }
 
 fn window_card(window: &LimitWindow, p: &Pal) -> El {
@@ -117,10 +96,11 @@ fn window_card(window: &LimitWindow, p: &Pal) -> El {
 
 pub(super) fn view(s: &App, p: &Pal) -> El {
     let mut account = card("codex-allowance", p.primary, p);
-    if let Some(data) = &s.allowances.codex {
+    if let Some(data) = &s.allowance {
         let title = match data.plan.as_str() {
             "plus" => "ChatGPT Plus".to_string(),
-            "pro" => "ChatGPT Pro".to_string(),
+            "free" => "ChatGPT Free".to_string(),
+            "pro" | "pro_100" | "pro_200" | "pro_500" => "ChatGPT Pro".to_string(),
             "business" => "ChatGPT Business".to_string(),
             "" => "Codex".into(),
             plan => format!("Codex · {plan}"),
@@ -136,135 +116,48 @@ pub(super) fn view(s: &App, p: &Pal) -> El {
     } else {
         account = account.child(card_header("ChatGPT and Codex", "Use Codex with your ChatGPT account to see its reported limits here. Check Settings → Usage in ChatGPT for current limits.", p));
     }
-    let mut counters = card("manual-allowances", p.violet, p)
-        .child(card_header("Monthly counters", "Active harnesses appear automatically. Calendar totals include cached tokens across devices. Set a renewal day and optional limit to track a different cycle.",p));
-    for counter in &s.allowances.counters {
-        let remaining = counter
-            .plan
-            .as_ref()
-            .and_then(|plan| plan.cap)
-            .map(|cap| {
-                format!(
-                    " · {} left of {}",
-                    fmt_tokens(cap.saturating_sub(counter.used)),
-                    fmt_tokens(cap)
-                )
-            })
-            .unwrap_or_default();
-        counters = counters.child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .items_center()
-                .flex_wrap()
-                .child(
-                    text(agent_name(&counter.agent))
-                        .font(st_name())
-                        .color(p.text)
-                        .w(105.0),
-                )
-                .child(
-                    text(format!(
-                        "{} tokens used{remaining}",
-                        fmt_tokens(counter.used)
-                    ))
-                    .font(st_caption())
-                    .color(p.text_secondary)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .wrap(),
-                )
-                .child(
-                    text(if counter.plan.is_some() {
-                        format!("Renews {}", counter.resets.format("%b %-d"))
-                    } else {
-                        format!(
-                            "Calendar month · Resets {}",
-                            counter.resets.format("%b %-d")
-                        )
-                    })
-                    .font(st_caption())
-                    .color(p.text_secondary)
-                    .single_line(),
-                ),
-        );
-    }
-    let mut agents = row().w_full().gap(5.0).flex_wrap();
-    for agent in AGENTS {
-        agents = agents.child(filter_chip(
-            format!("allowance-{agent}"),
-            agent_name(agent),
-            s.allowance_agent == agent,
-            agent_tint(agent, p),
-            move |s, _| s.select_plan(agent),
-            p,
-        ));
-    }
-    let mut actions = row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .flex_wrap()
-        .child(
-            text("Renewal day")
-                .font(st_caption())
-                .color(p.text_secondary)
-                .single_line(),
-        )
-        .child(sync_field(
-            "allowance-day",
-            "Renewal day",
-            "Day of month (1–31)",
-            &s.allowance_day,
-            p,
-            |s| &mut s.allowance_day,
-        ))
-        .child(
-            text("Monthly tokens")
-                .font(st_caption())
-                .color(p.text_secondary)
-                .single_line(),
-        )
-        .child(sync_field(
-            "allowance-cap",
-            "Monthly tokens",
-            "Optional",
-            &s.allowance_cap,
-            p,
-            |s| &mut s.allowance_cap,
-        ))
-        .child(sync_primary_button(
-            "allowance-save",
-            "Save",
-            |s, _| s.save_plan(false),
-            p,
-        ));
-    if s.allowances
-        .counters
-        .iter()
-        .any(|c| c.agent == s.allowance_agent && c.plan.is_some())
-    {
-        actions = actions.child(sync_ghost_button(
-            "allowance-remove",
-            "Use calendar month",
-            p.negative,
-            |s, _| s.save_plan(true),
-            p,
-        ));
-    }
-    let mut page = col()
+    let prices = s
+        .allowance
+        .as_ref()
+        .and_then(|data| subscription_prices(&data.plan));
+    let (monthly, yearly) = prices.unwrap_or_else(|| ("—".into(), "—".into()));
+    let subscription = card("subscription-prices", p.violet, p).child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .child(price_tile(
+                "subscription-monthly",
+                "Monthly subscription · USD",
+                monthly,
+                p,
+            ))
+            .child(price_tile(
+                "subscription-yearly",
+                "Yearly total · USD",
+                yearly,
+                p,
+            )),
+    );
+    col()
         .key("tab-allowances")
         .w_full()
         .gap(16.0)
         .child(account)
-        .child(counters.child(agents).child(actions));
-    if let Some(error) = &s.allowance_error {
-        page = page.child(
-            text(error.clone())
-                .font(st_caption())
-                .color(p.negative)
-                .wrap(),
+        .child(subscription)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prices_use_identifiable_plans_only() {
+        assert_eq!(
+            subscription_prices("plus"),
+            Some(("$20".into(), "$240".into()))
         );
+        assert_eq!(subscription_prices("pro"), None);
+        assert_eq!(subscription_prices("business"), None);
+        assert_eq!(price_labels(1999), ("$19.99".into(), "$240".into()));
     }
-    page
 }

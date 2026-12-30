@@ -18,7 +18,7 @@ mod theme;
 mod worker;
 use sync_ui::sync_tab;
 use worker::worker;
-use wt_store::allowance::{Allowances, Plan};
+use wt_store::allowance::CodexAllowance;
 use wt_store::report::{SESSION_PAGE_SIZE, SessionPage};
 
 use chrono::{DateTime, Datelike, Local, NaiveDate};
@@ -173,10 +173,6 @@ enum Job {
         search: String,
         page: usize,
     },
-    SavePlan {
-        agent: String,
-        plan: Option<Plan>,
-    },
     Scan {
         query: Query,
         full: bool,
@@ -221,7 +217,7 @@ enum Msg {
         page: usize,
         result: Result<SessionPage, String>,
     },
-    Allowances(Result<Allowances, String>),
+    Allowances(Option<CodexAllowance>),
     Scanned(ScanInfo),
     Synced(Box<SyncUpdate>),
     TelegramProgress(TelegramProgress),
@@ -254,11 +250,7 @@ struct App {
     session_results: Option<SessionPage>,
     session_detail: Option<String>,
     profile: profile::Profile,
-    allowances: Allowances,
-    allowance_agent: String,
-    allowance_day: TextEdit,
-    allowance_cap: TextEdit,
-    allowance_error: Option<String>,
+    allowance: Option<CodexAllowance>,
     scanning: bool,
     loading: bool,
     loading_since: Option<Instant>,
@@ -565,20 +557,7 @@ impl App {
                                 }
                             }
                         }
-                        Msg::Allowances(result) => match result {
-                            Ok(data) => {
-                                let first = self.allowances.counters.is_empty()
-                                    && !data.counters.is_empty();
-                                self.allowances = data;
-                                if first
-                                    && self.allowance_cap.text.is_empty()
-                                    && self.allowance_day.text == "1"
-                                {
-                                    self.select_plan(&self.allowance_agent.clone());
-                                }
-                            }
-                            Err(e) => self.allowance_error = Some(e),
-                        },
+                        Msg::Allowances(data) => self.allowance = data,
                         Msg::Scanned(info) => {
                             self.scanning = false;
                             if info.inserted > 0 {
@@ -718,11 +697,7 @@ fn init() -> App {
         session_results: None,
         session_detail: None,
         profile: profile::Profile::load(&marks),
-        allowances: Allowances::default(),
-        allowance_agent: "codex".into(),
-        allowance_day: TextEdit::new("1"),
-        allowance_cap: TextEdit::default(),
-        allowance_error: None,
+        allowance: None,
         // Only the live window queues the startup scan.
         scanning: false,
         loading: false,
@@ -3706,9 +3681,7 @@ fn scene_profile(s: &mut App) {
 
 fn scene_allowances(s: &mut App) {
     s.tab = Tab::Allowances;
-    if let Ok(store) = Store::open(&default_db_path()) {
-        s.allowances = store.allowances().unwrap_or_default();
-    }
+    s.allowance = wt_store::allowance::latest_allowance();
 }
 
 fn scene_noir_overview(s: &mut App) {
@@ -4023,11 +3996,7 @@ mod tests {
             session_results: None,
             session_detail: None,
             profile: profile::Profile::default(),
-            allowances: Allowances::default(),
-            allowance_agent: "codex".into(),
-            allowance_day: TextEdit::new("1"),
-            allowance_cap: TextEdit::default(),
-            allowance_error: None,
+            allowance: None,
             scanning: false,
             loading: false,
             loading_since: None,
@@ -4192,6 +4161,7 @@ mod tests {
         app.drain();
         let mut rt = Runtime::new(app, view, (900.0, 680.0), env());
         rt.frame(0.0);
+        assert!(rt.find("project-add").is_some());
         rt.click("profile-edit");
         rt.frame(0.016);
         for field in [
@@ -4329,27 +4299,20 @@ mod tests {
     }
 
     #[test]
-    fn allowance_form_validates_and_queues_a_plan() {
-        let (mut app, jobs, _) = test_app(fixture(30, 0));
+    fn allowances_show_subscription_prices_instead_of_counters() {
+        let (mut app, _, _) = test_app(fixture(30, 0));
         app.tab = Tab::Allowances;
-        app.allowance_day = TextEdit::new("32");
-        app.save_plan(false);
-        assert!(app.allowance_error.is_some());
-        assert!(jobs.try_recv().is_err());
-        app.allowance_day = TextEdit::new("15");
-        app.allowance_cap = TextEdit::new("10,000");
-        app.save_plan(false);
-        assert!(matches!(
-            jobs.try_recv(),
-            Ok(Job::SavePlan {
-                plan: Some(Plan {
-                    reset_day: 15,
-                    cap: Some(10_000),
-                    ..
-                }),
-                ..
-            })
-        ));
+        app.allowance = Some(CodexAllowance {
+            plan: "plus".into(),
+            observed_ms: 0,
+            windows: vec![],
+        });
+        let mut rt = Runtime::new(app, view, (900.0, 680.0), env());
+        rt.frame(0.0);
+        assert!(rt.presented("subscription-monthly").is_some());
+        assert!(rt.presented("subscription-yearly").is_some());
+        assert!(rt.find("manual-allowances").is_none());
+        assert!(rt.find("allowance-save").is_none());
     }
 
     #[test]
