@@ -6,7 +6,28 @@ Widetok tracks AI token usage and estimated costs across your Mac and Windows co
 
 ![Widetok Overview showing daily token usage, estimated costs and a Mac and Windows PC side by side](docs/dashboard/overview.webp)
 
-*The dashboard screenshots use sample data, including fictional devices, projects and a profile.* [View the Noir theme](docs/dashboard/noir-overview.webp)
+*The dashboard screenshots use sample data, including fictional devices, projects, subscription readings and a profile.*
+
+<details>
+<summary>All 11 tabs in Widetok and Noir</summary>
+
+Select a screenshot to view it at full size.
+
+| Tab | Widetok | Noir |
+| --- | --- | --- |
+| Overview | [![Overview in Widetok](docs/dashboard/overview.webp)](docs/dashboard/overview.webp) | [![Overview in Noir](docs/dashboard/noir-overview.webp)](docs/dashboard/noir-overview.webp) |
+| Profile | [![Profile in Widetok](docs/dashboard/profile.webp)](docs/dashboard/profile.webp) | [![Profile in Noir](docs/dashboard/noir-profile.webp)](docs/dashboard/noir-profile.webp) |
+| Agents | [![Agents in Widetok](docs/dashboard/agents.webp)](docs/dashboard/agents.webp) | [![Agents in Noir](docs/dashboard/noir-agents.webp)](docs/dashboard/noir-agents.webp) |
+| Models | [![Models in Widetok](docs/dashboard/models.webp)](docs/dashboard/models.webp) | [![Models in Noir](docs/dashboard/noir-models.webp)](docs/dashboard/noir-models.webp) |
+| Projects | [![Projects in Widetok](docs/dashboard/projects.webp)](docs/dashboard/projects.webp) | [![Projects in Noir](docs/dashboard/noir-projects.webp)](docs/dashboard/noir-projects.webp) |
+| Devices | [![Devices in Widetok](docs/dashboard/devices.webp)](docs/dashboard/devices.webp) | [![Devices in Noir](docs/dashboard/noir-devices.webp)](docs/dashboard/noir-devices.webp) |
+| Tools | [![Tools in Widetok](docs/dashboard/tools.webp)](docs/dashboard/tools.webp) | [![Tools in Noir](docs/dashboard/noir-tools.webp)](docs/dashboard/noir-tools.webp) |
+| Skills | [![Skills in Widetok](docs/dashboard/skills.webp)](docs/dashboard/skills.webp) | [![Skills in Noir](docs/dashboard/noir-skills.webp)](docs/dashboard/noir-skills.webp) |
+| Sessions | [![Sessions in Widetok](docs/dashboard/sessions.webp)](docs/dashboard/sessions.webp) | [![Sessions in Noir](docs/dashboard/noir-sessions.webp)](docs/dashboard/noir-sessions.webp) |
+| Allowances | [![Allowances in Widetok](docs/dashboard/allowances.webp)](docs/dashboard/allowances.webp) | [![Allowances in Noir](docs/dashboard/noir-allowances.webp)](docs/dashboard/noir-allowances.webp) |
+| Sync | [![Sync in Widetok](docs/dashboard/sync.webp)](docs/dashboard/sync.webp) | [![Sync in Noir](docs/dashboard/noir-sync.webp)](docs/dashboard/noir-sync.webp) |
+
+</details>
 
 ## Run
 
