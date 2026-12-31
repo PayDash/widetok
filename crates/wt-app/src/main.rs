@@ -165,6 +165,7 @@ impl Metric {
 
 enum Job {
     Profile(Option<String>, Option<Period>),
+    Pair(bool),
     Load {
         query: Query,
     },
@@ -221,6 +222,7 @@ enum Msg {
     Scanned(ScanInfo),
     Synced(Box<SyncUpdate>),
     TelegramProgress(TelegramProgress),
+    Pairing(Result<Option<String>, String>),
     Failed(String),
 }
 
@@ -269,6 +271,7 @@ struct App {
     sync_token: TextEdit,
     sync_chat: TextEdit,
     show_code: bool,
+    pair_code: Option<String>,
     sync_mode: SyncMode,
     telegram_help: bool,
 }
@@ -300,6 +303,12 @@ impl App {
     }
 
     fn select_tab(&mut self, tab: Tab) {
+        if self.tab == Tab::Sync && tab != Tab::Sync {
+            self.show_code = false;
+            if self.pair_code.is_some() {
+                self.pair(false);
+            }
+        }
         let previous = self.query();
         self.tab = tab;
         if self.query() != previous {
@@ -442,6 +451,15 @@ impl App {
         }
     }
 
+    fn pair(&mut self, open: bool) {
+        self.show_code = false;
+        self.pair_code = None;
+        self.sync_error = None;
+        if self.jobs.send(Job::Pair(open)).is_err() {
+            self.sync_error = Some("Background worker stopped.".into());
+        }
+    }
+
     fn sync_host(&mut self) {
         if self.sync_busy {
             return;
@@ -455,7 +473,8 @@ impl App {
         }
         let code = self.sync_code_input.text.trim().to_string();
         if code.is_empty() {
-            self.sync_error = Some("Paste the pairing code from the host computer.".to_string());
+            self.sync_error =
+                Some("Enter the eight digits shown on the other computer.".to_string());
             return;
         }
         self.send_sync(SyncAction::JoinDirect { code });
@@ -570,6 +589,18 @@ impl App {
                             self.telegram_progress = Some(progress);
                             self.sync_error = None;
                         }
+                        Msg::Pairing(result) => match result {
+                            Ok(code) => {
+                                self.pair_code = code;
+                                if self.tab != Tab::Sync && self.pair_code.is_some() {
+                                    self.pair(false);
+                                }
+                            }
+                            Err(error) => {
+                                self.pair_code = None;
+                                self.sync_error = Some(error);
+                            }
+                        },
                         Msg::Synced(update) => {
                             self.telegram_progress = None;
                             let had = self.sync.is_some();
@@ -589,16 +620,14 @@ impl App {
                             self.sync_last = update.outcome;
                             self.sync_error = update.error;
                             if !had && self.sync.is_some() {
-                                self.show_code = self
-                                    .sync
-                                    .as_ref()
-                                    .is_some_and(|cfg| cfg.role == SyncRole::Host);
+                                self.show_code = false;
                                 self.sync_code_input = TextEdit::default();
                                 self.sync_token = TextEdit::default();
                                 self.sync_chat = TextEdit::default();
                             }
                             if had && self.sync.is_none() {
                                 self.show_code = false;
+                                self.pair_code = None;
                                 self.sync_mode = SyncMode::Direct;
                                 self.sync_last = None;
                                 if self.filter_device.take().is_some() {
@@ -717,6 +746,7 @@ fn init() -> App {
         sync_token: TextEdit::default(),
         sync_chat: TextEdit::default(),
         show_code: false,
+        pair_code: None,
         sync_mode: SyncMode::Direct,
         telegram_help: false,
     }
@@ -3573,7 +3603,10 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             [(0.0, p.bg_soft.alpha(0.95)), (0.26, p.bg), (1.0, p.bg)],
         )
         .child(
-            if matches!(s.tab, Tab::Profile | Tab::Allowances | Tab::Devices) {
+            if matches!(
+                s.tab,
+                Tab::Profile | Tab::Allowances | Tab::Devices | Tab::Sync
+            ) {
                 el()
             } else {
                 filter_bar_el(s, &p)
@@ -3730,7 +3763,7 @@ fn scene_sync_on(s: &mut App) {
         telegram_token: String::new(),
         telegram_chat: String::new(),
     });
-    s.show_code = true;
+    s.pair_code = Some("12345678".into());
     s.sync_last = Some(SyncOutcome {
         exported_frames: 1,
         exported_records: 42,
@@ -4015,6 +4048,7 @@ mod tests {
             sync_token: TextEdit::default(),
             sync_chat: TextEdit::default(),
             show_code: false,
+            pair_code: None,
             sync_mode: SyncMode::Direct,
             telegram_help: false,
         };
@@ -4717,12 +4751,21 @@ mod tests {
         assert!(rt.state.drain());
         assert!(rt.state.sync.is_some());
         assert!(!rt.state.sync_busy);
-        assert!(rt.state.show_code);
+        msgs.send(Msg::Pairing(Ok(Some("01234567".into()))))
+            .unwrap();
+        assert!(rt.state.drain());
+        assert_eq!(rt.state.pair_code.as_deref(), Some("01234567"));
         assert_eq!(rt.state.sync_last.as_ref().unwrap().imported_records, 7);
         rt.invalidate();
         rt.frame(0.016);
         assert!(rt.presented("sync-connected").is_some());
-        assert!(rt.presented("sync-code-value").is_some());
+        assert!(rt.presented("sync-short-code").is_some());
+        assert!(rt.find("sync-code-value").is_none());
+        rt.click("sync-pair");
+        assert!(matches!(jobs.try_recv(), Ok(Job::Pair(false))));
+        rt.frame(0.020);
+        rt.click("sync-pair");
+        assert!(matches!(jobs.try_recv(), Ok(Job::Pair(true))));
         rt.click("sync-now");
         match jobs.try_recv() {
             Ok(Job::Sync {
@@ -4765,7 +4808,7 @@ mod tests {
     fn sync_setup_switches_modes_and_joins_direct_host() {
         let (mut app, jobs, _msgs) = test_app(fixture(30, 7152));
         app.tab = Tab::Sync;
-        app.sync_code_input = TextEdit::new("V1RVMdirectcode");
+        app.sync_code_input = TextEdit::new("0123 4567");
         let mut rt = Runtime::new(app, view, (1280.0, 1000.0), env());
         rt.frame(0.0);
         rt.click("sync-mode-telegram");
@@ -4787,7 +4830,7 @@ mod tests {
             Ok(Job::Sync {
                 action: SyncAction::JoinDirect { code },
                 ..
-            }) => assert_eq!(code, "V1RVMdirectcode"),
+            }) => assert_eq!(code, "0123 4567"),
             _ => panic!("expected a JoinDirect sync job"),
         }
     }

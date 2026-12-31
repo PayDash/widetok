@@ -96,7 +96,17 @@ ChatGPT and Codex can share allowance. The provider percentages cannot be conver
 
 ## Sync
 
-Widetok keeps local usage in SQLite. Sync exchanges encrypted usage, profile and Showcase updates through Telegram or a direct connection over LAN or Tailscale. Keep the host app open for direct sync. Telegram lets each computer catch up independently.
+Widetok keeps local usage in SQLite. Sync exchanges encrypted usage, profile and Showcase updates. Local sync works on your own network. Telegram lets each computer catch up independently.
+
+### Local sync
+
+1. Connect both computers to the same Wi-Fi or Ethernet network. Open **Sync** in Widetok on both computers. Allow local network access if prompted.
+2. On the computer you keep online, choose **Start local sync**. For an existing host, choose **Pair a computer**.
+3. On the other computer, enter the eight digits and press **Enter** or click **Pair**. The code works once and expires after five minutes. Choose **Pair a computer** again for a fresh code.
+
+Keep Widetok open on the host. The other computer checks for changes every 15 seconds while connected. Check **Devices** after the first transfer.
+
+If discovery fails, check that both computers can communicate on the local network. Guest Wi-Fi often isolates devices. Allow Widetok through your firewall on private networks. For older clients, networks that block discovery or a Tailscale connection, choose **Use long code** on the host and paste it into the same field. This code contains the vault key and stays valid, so keep it private.
 
 ### Telegram setup
 

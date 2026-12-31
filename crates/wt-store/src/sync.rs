@@ -9,6 +9,7 @@
 //! AAD `vault_id|device_id|frame_id`. The pairing code carries vault id + key,
 //! plus the host's reachable URLs for direct sync.
 
+pub mod pairing;
 pub mod profile;
 
 use crate::{Store, hex_encode, now_ms, random_bytes, report::DeviceInfo};
@@ -19,7 +20,7 @@ use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -326,10 +327,15 @@ pub fn connect_code(cfg: &SyncConfig) -> Result<String, String> {
         raw.extend_from_slice(DIRECT_CODE_PREFIX);
         raw.extend_from_slice(&vid);
         raw.extend_from_slice(&key);
-        let count =
-            u16::try_from(cfg.hub_urls.len()).map_err(|_| "too many addresses".to_string())?;
+        let current = local_hub_urls(cfg.port);
+        let urls = if current.is_empty() {
+            &cfg.hub_urls
+        } else {
+            &current
+        };
+        let count = u16::try_from(urls.len()).map_err(|_| "too many addresses".to_string())?;
         raw.extend_from_slice(&count.to_le_bytes());
-        for url in &cfg.hub_urls {
+        for url in urls {
             push_len_str(&mut raw, url, 200)?;
         }
     } else if cfg.role == SyncRole::Telegram
@@ -437,8 +443,7 @@ pub fn direct_vault_dir(vault_id: &str) -> PathBuf {
     local_vault_dir(&crate::data_dir().join("vaults"), vault_id)
 }
 
-/// Local IPv4 addresses other devices can reach: Tailscale (100.64.0.0/10) first,
-/// then the LAN address, skipping virtual adapters where possible.
+/// Prefer the local network and keep existing VPN routes as a fallback.
 fn local_hub_urls(port: u16) -> Vec<String> {
     let mut tailscale = Vec::new();
     let mut lan = Vec::new();
@@ -448,36 +453,24 @@ fn local_hub_urls(port: u16) -> Vec<String> {
                 continue;
             };
             let ip = v4.ip;
-            if ip.is_loopback() || ip.is_link_local() {
+            if ip.is_loopback() {
                 continue;
             }
             let oct = ip.octets();
             let url = format!("http://{ip}:{port}");
             if oct[0] == 100 && (64..=127).contains(&oct[1]) {
                 tailscale.push(url);
-            } else if ip.is_private() {
+            } else if ip.is_private() || ip.is_link_local() {
                 lan.push(url);
             }
         }
     }
-    if lan.is_empty() && tailscale.is_empty() {
-        // No interface list: ask the routing table for the outbound address.
-        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-            && sock.connect("8.8.8.8:80").is_ok()
-            && let Ok(addr) = sock.local_addr()
-            && let std::net::IpAddr::V4(ip) = addr.ip()
-            && !ip.is_loopback()
-            && !ip.is_unspecified()
-        {
-            lan.push(format!("http://{ip}:{port}"));
-        }
-    }
     tailscale.sort();
     lan.sort();
-    tailscale.extend(lan);
-    tailscale.dedup();
-    tailscale.truncate(8);
-    tailscale
+    lan.extend(tailscale);
+    lan.dedup();
+    lan.truncate(8);
+    lan
 }
 
 fn pick_free_port() -> Result<u16, String> {
@@ -517,9 +510,16 @@ fn create_direct_vault_in(root: &Path) -> Result<(SyncConfig, String), String> {
     Ok((cfg, code))
 }
 
-/// Joins a direct-sync vault hosted by another computer. The pairing code
-/// carries the host's LAN/Tailscale URLs.
+/// Short codes discover a local host. Long codes carry the host addresses.
 pub fn join_direct_vault(code: &str) -> Result<SyncConfig, String> {
+    if let Some(pin) = pairing::short_code(code) {
+        let invite = pairing::join(&pin)?;
+        let mut cfg = join_direct_vault_in(&crate::data_dir().join("vaults"), &invite)?;
+        let url = reachable_hub(&cfg)?;
+        cfg.hub_urls.retain(|candidate| candidate != &url);
+        cfg.hub_urls.insert(0, url);
+        return Ok(cfg);
+    }
     join_direct_vault_in(&crate::data_dir().join("vaults"), code)
 }
 
@@ -640,6 +640,9 @@ fn join_telegram_vault_in(root: &Path, code: &str) -> Result<SyncConfig, String>
 
 /// Joins a direct or Telegram vault using its pairing code.
 pub fn join_from_code(code: &str) -> Result<SyncConfig, String> {
+    if pairing::short_code(code).is_some() {
+        return join_direct_vault(code);
+    }
     if parse_connect_code(code)?.telegram.is_some() {
         join_telegram_vault(code)
     } else {
@@ -1124,7 +1127,7 @@ fn reachable_hub(cfg: &SyncConfig) -> Result<String, String> {
         tried.join(", ")
     };
     Err(format!(
-        "Can't reach the host computer. Make sure it is on and Widetok is open, and both computers are on the same Wi-Fi or signed in to Tailscale. Tried: {list}"
+        "Can't reach the host computer. Keep Widetok open on both computers and check the local network and firewall. Tried: {list}"
     ))
 }
 

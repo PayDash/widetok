@@ -79,14 +79,18 @@ fn sync_status_line(s: &App, p: &Pal) -> El {
                     .looping(LoopSpec::rotation(1.1).essential(true)),
             )
             .child(
-                text("Syncing encrypted shards…")
-                    .font(st_caption())
-                    .color(p.text_secondary)
-                    .single_line(),
+                text(if s.sync.is_none() && s.sync_mode == SyncMode::Direct {
+                    "Connecting…"
+                } else {
+                    "Syncing encrypted data…"
+                })
+                .font(st_caption())
+                .color(p.text_secondary)
+                .single_line(),
             );
     } else if let Some(err) = &s.sync_error {
         line = line.child(
-            text(format!("Sync problem: {}", tail(err, 240)))
+            text(tail(err, 320))
                 .font(TextStyle::new(12.0, 500.0))
                 .color(p.negative)
                 .wrap(),
@@ -144,14 +148,18 @@ fn sync_setup_card(s: &App, p: &Pal) -> El {
         "sync-code",
         "Pairing code",
         match s.sync_mode {
-            SyncMode::Direct => "Paste the pairing code from the host computer",
+            SyncMode::Direct => "8-digit code from your other computer",
             _ => "Paste the pairing code from the other computer",
         },
         &s.sync_code_input,
         p,
         |s: &mut App| &mut s.sync_code_input,
     )
-    .secure();
+    .secure()
+    .on_submit(|s: &mut App, _| match s.sync_mode {
+        SyncMode::Direct => s.sync_join_direct(),
+        SyncMode::Telegram => s.sync_telegram_join(),
+    });
 
     match s.sync_mode {
         SyncMode::Telegram => {
@@ -216,12 +224,12 @@ fn sync_setup_card(s: &App, p: &Pal) -> El {
         SyncMode::Direct => card("sync-setup", p.primary, p)
             .gap(10.0)
             .child(card_header(
-                "Share usage across your computers",
-                "Host on one computer and join from another over the same Wi-Fi or Tailscale.",
+                "Pair on your local network",
+                "Connect both computers to the same Wi-Fi or Ethernet network and open Widetok on each.",
                 p,
             ))
             .child(el().h(4.0))
-            .child(section_label("THIS IS MY MAIN COMPUTER", p))
+            .child(section_label("FIRST COMPUTER", p))
             .child(
                 row()
                     .w_full()
@@ -230,12 +238,12 @@ fn sync_setup_card(s: &App, p: &Pal) -> El {
                     .flex_wrap()
                     .child(sync_primary_button(
                         "sync-host",
-                        "Host vault on this computer",
+                        "Start local sync",
                         |s: &mut App, _: &mut Tx| s.sync_host(),
                         p,
                     ))
                     .child(
-                        text("Stays online while Widetok is open. You'll get a pairing code to paste on the other computer.")
+                        text("Start on the computer you keep online. Widetok will show an eight-digit code.")
                             .font(st_caption())
                             .color(p.text_muted)
                             .grow(1.0)
@@ -246,7 +254,7 @@ fn sync_setup_card(s: &App, p: &Pal) -> El {
             .child(el().h(2.0))
             .child(hairline(p))
             .child(el().h(2.0))
-            .child(section_label("JOIN A COMPUTER THAT IS HOSTING", p))
+            .child(section_label("SECOND COMPUTER", p))
             .child(
                 row()
                     .w_full()
@@ -255,14 +263,14 @@ fn sync_setup_card(s: &App, p: &Pal) -> El {
                     .child(code_input)
                     .child(sync_ghost_button(
                         "sync-direct-join",
-                        "Join host",
+                        "Pair",
                         p.primary_hi,
                         |s: &mut App, _: &mut Tx| s.sync_join_direct(),
                         p,
                     )),
             )
             .child(
-                text("Paste the pairing code from the host computer. Widetok checks for changes every 15 seconds while both apps are open.")
+                text("Enter the code from the first computer. If prompted, allow local network access on both devices.")
                     .font(st_caption())
                     .color(p.text_muted)
                     .wrap(),
@@ -305,19 +313,23 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
         .and_then(|r| r.facets.devices.iter().find(|d| d.is_local))
         .map(|d| d.name.clone())
         .unwrap_or_else(wt_store::hostname);
-    let code = sync::connect_code(cfg).unwrap_or_default();
+    let code = if s.show_code {
+        sync::connect_code(cfg).unwrap_or_default()
+    } else {
+        String::new()
+    };
     let copy_code = code.clone();
     let shown_code = break_code(&code);
     let short_id: String = cfg.vault_id.chars().take(8).collect();
     let direct = matches!(cfg.role, SyncRole::Host | SyncRole::Client);
     let (title, subtitle) = match cfg.role {
         SyncRole::Host => (
-            "Hosting this vault",
-            "Keep Widetok open on this computer. Other computers join with the pairing code below over the same Wi-Fi or Tailscale.",
+            "Local sync · Host",
+            "Keep Widetok open here so your other computers can sync on the local network.",
         ),
         SyncRole::Client => (
-            "Connected to host",
-            "Usage syncs automatically every few seconds while the host computer is on and Widetok is open there.",
+            "Local sync · Connected",
+            "Widetok checks for changes every 15 seconds while both computers are online.",
         ),
         SyncRole::Telegram => (
             "Telegram sync",
@@ -369,17 +381,7 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                 ),
         )
         .child(if direct {
-            col()
-                .w_full()
-                .gap(3.0)
-                .child(section_label("HOST ADDRESSES", p))
-                .child(
-                    text(cfg.hub_urls.join("\n"))
-                        .font(st_mono(12.0, 500.0))
-                        .color(p.text_secondary)
-                        .wrap()
-                        .selectable(true),
-                )
+            el()
         } else {
             col()
                 .w_full()
@@ -405,16 +407,38 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                     |s: &mut App, _: &mut Tx| s.sync_run(),
                     p,
                 ))
+                .child(if cfg.role == SyncRole::Host {
+                    sync_ghost_button(
+                        "sync-pair",
+                        if s.pair_code.is_some() {
+                            "Cancel pairing"
+                        } else {
+                            "Pair a computer"
+                        },
+                        p.primary_hi,
+                        |s, _| s.pair(s.pair_code.is_none()),
+                        p,
+                    )
+                } else {
+                    el()
+                })
                 .child(if cfg.role != SyncRole::Client {
                     sync_ghost_button(
                         "sync-toggle-code",
                         if s.show_code {
                             "Hide pairing code"
+                        } else if direct {
+                            "Use long code"
                         } else {
                             "Show pairing code"
                         },
-                        p.primary_hi,
-                        |s: &mut App, _: &mut Tx| s.show_code = !s.show_code,
+                        p.text_secondary,
+                        |s, _| {
+                            if s.pair_code.is_some() {
+                                s.pair(false);
+                            }
+                            s.show_code = !s.show_code;
+                        },
                         p,
                     )
                 } else {
@@ -428,6 +452,17 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                     p,
                 )),
         );
+    if let Some(pin) = &s.pair_code {
+        c = c.child(
+            col().w_full().gap(8.0).padding(18.0).radius(12.0)
+                .fill(p.bg.alpha(0.65)).border(1.0, p.primary.alpha(0.4))
+                .child(section_label("PAIRING CODE", p))
+                .child(text(format!("{} {}", &pin[..4], &pin[4..]))
+                    .key("sync-short-code").font(st_mono(32.0, 700.0)).color(p.primary_hi).single_line())
+                .child(text("On your other computer, open Sync, enter this code and choose Pair. It works once and expires in five minutes.")
+                    .font(st_name()).color(p.text_secondary).wrap())
+        );
+    }
     c = c.child(sync_status_line(s, p));
     if s.show_code && !code.is_empty() && cfg.role != SyncRole::Client {
         c = c.child(
@@ -441,7 +476,7 @@ fn sync_connected_card(s: &App, cfg: &SyncConfig, p: &Pal) -> El {
                 .child(section_label("PAIRING CODE", p))
                 .child(
                     text(if direct {
-                        "On your other computer open Sync → Join a computer that is hosting and paste this code. Anyone with this code can read this vault, so keep it between your devices."
+                        "Paste this code in Sync on the other computer. It contains the vault key and stays valid, so keep it private."
                     } else {
                         "On your other computer open Sync → Use Telegram instead. Paste this code under Join with code. It contains the bot token and vault key. Keep it private."
                     })
@@ -498,7 +533,7 @@ fn sync_devices_card(report: Option<&Report>, p: &Pal) -> El {
     let devices: &[DeviceInfo] = report.map(|r| r.facets.devices.as_slice()).unwrap_or(&[]);
     if devices.len() <= 1 && !devices.iter().any(|d| !d.is_local) {
         return c.child(empty_note(
-            "No other computer has synced yet. Install Widetok on your other computer, join this vault with the pairing code, and its usage shows up here within a few seconds.",
+            "Your other computers will appear here after their first sync.",
             p,
         ));
     }
@@ -640,7 +675,7 @@ fn telegram_help(s: &App, p: &Pal) -> El {
 
 pub(super) fn sync_tab(s: &App, p: &Pal) -> El {
     let report = s.report_current();
-    let device_count = report.map(|r| r.facets.devices.len()).unwrap_or(0);
+    let device_count = report.map(|r| r.facets.devices.len()).unwrap_or(1);
     let (stat, label) = if s.sync.is_some() {
         (device_count.to_string(), "devices on this vault")
     } else {

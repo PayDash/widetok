@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::VecDeque;
 use std::time::Instant;
+use wt_store::sync::pairing::Invitation;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -70,6 +71,7 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
     let db = default_db_path();
     let mut store: Option<Store> = None;
     let mut config: Option<SyncConfig> = sync::load_config();
+    let mut invitation: Option<Invitation> = None;
     let mut last_query = Query::calendar(Period::Day(0));
     let mut sync_failed = false;
     let mut telegram: Option<TelegramProgress> = None;
@@ -85,7 +87,25 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
     };
     loop {
         let now = Instant::now();
+        if let Some(paired) = invitation.as_mut().and_then(Invitation::result) {
+            invitation = None;
+            if paired {
+                next_sync = now + Duration::from_secs(1);
+            }
+            deliver(
+                &out,
+                &slot,
+                Msg::Pairing(if paired {
+                    Ok(None)
+                } else {
+                    Err("Pairing ended. Choose Pair a computer for a new code.".into())
+                }),
+            );
+        }
         let mut deadline = next_sync;
+        if invitation.is_some() {
+            deadline = deadline.min(now + Duration::from_millis(400));
+        }
         if autoscan {
             deadline = deadline.min(next_scan);
         }
@@ -100,6 +120,7 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                         full: false,
                     }
                 }
+                Err(RecvTimeoutError::Timeout) if Instant::now() < next_sync => continue,
                 Err(RecvTimeoutError::Timeout) => {
                     next_sync = Instant::now() + Duration::from_secs(15);
                     if let Some(mut progress) = telegram
@@ -167,6 +188,23 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
             _ => job,
         };
         match job {
+            Job::Pair(open) => {
+                invitation = None;
+                let result = if open {
+                    config
+                        .as_ref()
+                        .ok_or_else(|| "Start local sync first.".to_string())
+                        .and_then(Invitation::start)
+                        .map(|invite| {
+                            let code = invite.code.clone();
+                            invitation = Some(invite);
+                            Some(code)
+                        })
+                } else {
+                    Ok(None)
+                };
+                deliver(&out, &slot, Msg::Pairing(result));
+            }
             Job::Profile(device, period) => {
                 let result = ensure_store(&mut store, &db)
                     .and_then(|store| store.profile_period(device.clone(), period))
@@ -261,6 +299,7 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                     error: None,
                 };
                 let mut reload = false;
+                let hosting = matches!(action, SyncAction::Host);
                 let res = ensure_store(&mut store, &db).and_then(|s| {
                     let next = match action {
                         SyncAction::Host => sync::create_direct_vault()?.0,
@@ -276,6 +315,7 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                             return Ok(());
                         }
                         SyncAction::Leave => {
+                            invitation = None;
                             sync::clear_config()?;
                             config = None;
                             reload = true;
@@ -312,6 +352,9 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                 sync_failed = update.error.is_some();
                 telegram = update.outcome.as_ref().and_then(|out| out.telegram);
                 next_sync = sync_deadline(telegram);
+                if hosting && update.error.is_none() {
+                    pending.push_front(Job::Pair(true));
+                }
                 deliver(&out, &slot, Msg::Synced(Box::new(update)));
                 if reload {
                     let res = ensure_store(&mut store, &db).and_then(|s| {
