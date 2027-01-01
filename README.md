@@ -315,10 +315,14 @@ Scenes include `yesterday`, `week`, `month`, `noir`, `noir-overview`, `cost`, `a
 - `crates/wt-cli` – `widetok` binary.
 - `crates/wt-app` – `widetok-app` Rune dashboard. `worker.rs` handles background jobs, `sessions.rs` handles search and pagination, `profile.rs` handles local profiles and PNG previews, `allowance_ui.rs` shows subscriptions, `sync_ui.rs` handles pairing, and `theme.rs` holds the palettes.
 
-### Release policy
+### Notes
 
-Publish a release only when the owner explicitly requests it. Regular pushes run CI checks. For an approved release, select the requested `v*` tag in the manual [release workflow](.github/workflows/release.yml) and enter the same tag in `release_tag`.
+I BUILT THIS FOR MYSELF
 
+Widetok was made for my own taste preference, you are free to fork it and do as u wish.
+I made this due to the inability to see my combined token usage on different devices.
+
+also rune is sexy as fuh <a href="https://github.com/anomalyco/rune">Rune</a>
 </details>
 
 <p align="center">
