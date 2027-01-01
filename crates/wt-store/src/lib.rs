@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS usage (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts_ms);
 CREATE INDEX IF NOT EXISTS usage_day ON usage(day);
+CREATE INDEX IF NOT EXISTS usage_unpriced ON usage(id) WHERE cost_source = 'unpriced';
 CREATE TABLE IF NOT EXISTS turn_tools (
   usage_id TEXT NOT NULL,
   ord INTEGER NOT NULL,
@@ -76,6 +77,7 @@ CREATE TABLE IF NOT EXISTS turn_tools (
   count INTEGER NOT NULL,
   PRIMARY KEY (usage_id, ord)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS legacy_skill_turns ON turn_tools(usage_id) WHERE kind = 'tool' AND name = 'skill';
 CREATE TABLE IF NOT EXISTS projects (
   project_id TEXT PRIMARY KEY,
   label TEXT NOT NULL
@@ -88,6 +90,10 @@ CREATE TABLE IF NOT EXISTS sources (
   parser_version INTEGER NOT NULL,
   error TEXT,
   parsed_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS scan_state (
+  path TEXT PRIMARY KEY,
+  checkpoint TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS devices (
@@ -117,6 +123,19 @@ pub struct ScanStats {
     pub errors: Vec<String>,
 }
 
+struct PreviousSource {
+    mtime_ns: i64,
+    size: i64,
+    checkpoint: Option<String>,
+}
+
+struct Source {
+    path: String,
+    mtime_ns: i64,
+    size: i64,
+    parsed: Result<wt_parsers::Parsed, String>,
+}
+
 pub struct Store {
     conn: Connection,
     device_id: String,
@@ -137,6 +156,9 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| e.to_string())?;
         conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(|e| e.to_string())?;
+        // Keep the usage and tool indexes resident during a large import.
+        conn.pragma_update(None, "cache_size", -32768)
             .map_err(|e| e.to_string())?;
         conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
         conn.execute(
@@ -220,57 +242,43 @@ impl Store {
     pub fn scan(&mut self, pricing: &Pricing, full: bool) -> ScanStats {
         let mut stats = ScanStats::default();
         for parser in wt_parsers::all() {
+            let mut batch = Vec::new();
+            let mut records = 0;
             for file in parser.files() {
                 stats.files_seen += 1;
                 let path = file.to_string_lossy().to_string();
                 let Ok((mtime_ns, size)) = source_stamp(&file) else {
                     continue;
                 };
-                if !full && self.source_fresh(&path, mtime_ns, size, parser.version()) {
-                    stats.files_skipped += 1;
-                    continue;
+                let mut checkpoint = None;
+                if !full && let Some(prior) = self.previous_source(&path, parser.as_ref()) {
+                    if prior.mtime_ns == mtime_ns && prior.size == size {
+                        stats.files_skipped += 1;
+                        continue;
+                    }
+                    if prior.size < size {
+                        checkpoint = prior.checkpoint;
+                    }
                 }
                 stats.files_parsed += 1;
-                match parser.parse(&file) {
-                    Ok(records) => {
-                        stats.records += records.len();
-                        match self.apply_records(parser.id(), &records, pricing) {
-                            Ok(n) => stats.inserted += n,
-                            Err(e) => {
-                                stats.errors.push(format!("{path}: {e}"));
-                                self.record_source(
-                                    &path,
-                                    parser.id(),
-                                    mtime_ns,
-                                    size,
-                                    parser.version(),
-                                    Some(&e),
-                                );
-                                continue;
-                            }
-                        }
-                        self.record_source(
-                            &path,
-                            parser.id(),
-                            mtime_ns,
-                            size,
-                            parser.version(),
-                            None,
-                        );
-                    }
-                    Err(e) => {
-                        stats.errors.push(format!("{path}: {e}"));
-                        self.record_source(
-                            &path,
-                            parser.id(),
-                            mtime_ns,
-                            size,
-                            parser.version(),
-                            Some(&e),
-                        );
-                    }
+                let parsed = parser.scan(&file, checkpoint.as_deref());
+                if let Ok(data) = &parsed {
+                    records += data.records.len();
+                    stats.records += data.records.len();
+                }
+                batch.push(Source {
+                    path,
+                    mtime_ns,
+                    size,
+                    parsed,
+                });
+                // Keep disk reads outside the write transaction and bound the batch.
+                if batch.len() >= 128 || records >= 5000 {
+                    self.write_batch(parser.as_ref(), &mut batch, pricing, &mut stats);
+                    records = 0;
                 }
             }
+            self.write_batch(parser.as_ref(), &mut batch, pricing, &mut stats);
         }
         // New bundled prices can cover previously unknown models on unchanged sources.
         if let Err(e) = self.update_prices(pricing, true) {
@@ -286,12 +294,14 @@ impl Store {
 
     fn update_prices(&mut self, pricing: &Pricing, missing_only: bool) -> Result<usize, String> {
         let rows: Vec<(String, String, u64, u64, u64, u64)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, model_raw, input, output, cache_read, cache_write FROM usage WHERE cost_source != 'reported' AND (NOT ?1 OR cost_source = 'unpriced')")
-                .map_err(|e| e.to_string())?;
+            let sql = if missing_only {
+                "SELECT id, model_raw, input, output, cache_read, cache_write FROM usage WHERE cost_source = 'unpriced'"
+            } else {
+                "SELECT id, model_raw, input, output, cache_read, cache_write FROM usage WHERE cost_source != 'reported'"
+            };
+            let mut stmt = self.conn.prepare_cached(sql).map_err(|e| e.to_string())?;
             let mapped = stmt
-                .query_map([missing_only], |r| {
+                .query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -329,37 +339,107 @@ impl Store {
         Ok(changed)
     }
 
-    fn source_fresh(&self, path: &str, mtime_ns: i64, size: i64, version: u32) -> bool {
-        self.conn
-            .query_row(
-                "SELECT mtime_ns, size, parser_version FROM sources WHERE path = ?1 AND error IS NULL",
-                params![path],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .is_some_and(|(m, s, v)| m == mtime_ns && s == size && v == i64::from(version))
-    }
-
-    fn record_source(
+    fn previous_source(
         &self,
         path: &str,
-        agent: &str,
-        mtime_ns: i64,
-        size: i64,
-        version: u32,
-        error: Option<&str>,
-    ) {
-        let _ = self.conn.execute(
-            "INSERT INTO sources(path, agent, mtime_ns, size, parser_version, error, parsed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(path) DO UPDATE SET agent=excluded.agent, mtime_ns=excluded.mtime_ns, size=excluded.size,
-               parser_version=excluded.parser_version, error=excluded.error, parsed_at=excluded.parsed_at",
-            params![path, agent, mtime_ns, size, i64::from(version), error, now_ms()],
-        );
+        parser: &dyn wt_parsers::Parser,
+    ) -> Option<PreviousSource> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT mtime_ns, size, checkpoint FROM sources LEFT JOIN scan_state USING(path)
+             WHERE path = ?1 AND agent = ?2 AND parser_version = ?3 AND error IS NULL",
+            )
+            .ok()?;
+        stmt.query_row(params![path, parser.id(), parser.version()], |row| {
+            Ok(PreviousSource {
+                mtime_ns: row.get(0)?,
+                size: row.get(1)?,
+                checkpoint: row.get(2)?,
+            })
+        })
+        .ok()
     }
 
+    fn write_batch(
+        &mut self,
+        parser: &dyn wt_parsers::Parser,
+        batch: &mut Vec<Source>,
+        pricing: &Pricing,
+        stats: &mut ScanStats,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        let result = (|| -> Result<usize, String> {
+            let mut tx = self.conn.transaction().map_err(|e| e.to_string())?;
+            let mut inserted = 0;
+            for source in batch.drain(..) {
+                let mut checkpoint = None;
+                let result = source.parsed.and_then(|parsed| {
+                    // A failing file must roll back its rows and leave its checkpoint retryable.
+                    let savepoint = tx.savepoint().map_err(|e| e.to_string())?;
+                    let count = insert_records(
+                        &savepoint,
+                        &self.device_id,
+                        parser.id(),
+                        &parsed.records,
+                        pricing,
+                    )?;
+                    savepoint.commit().map_err(|e| e.to_string())?;
+                    checkpoint = parsed.checkpoint;
+                    Ok(count)
+                });
+                let error = match result {
+                    Ok(count) => {
+                        inserted += count;
+                        None
+                    }
+                    Err(e) => {
+                        stats.errors.push(format!("{}: {e}", source.path));
+                        Some(e)
+                    }
+                };
+                let mut source_stmt = tx.prepare_cached(
+                    "INSERT INTO sources(path, agent, mtime_ns, size, parser_version, error, parsed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(path) DO UPDATE SET agent=excluded.agent, mtime_ns=excluded.mtime_ns, size=excluded.size,
+                       parser_version=excluded.parser_version, error=excluded.error, parsed_at=excluded.parsed_at",
+                ).map_err(|e| e.to_string())?;
+                source_stmt
+                    .execute(params![
+                        source.path,
+                        parser.id(),
+                        source.mtime_ns,
+                        source.size,
+                        parser.version(),
+                        error,
+                        now_ms()
+                    ])
+                    .map_err(|e| e.to_string())?;
+                if let Some(state) = checkpoint {
+                    tx.prepare_cached(
+                        "INSERT OR REPLACE INTO scan_state(path, checkpoint) VALUES (?1, ?2)",
+                    )
+                    .and_then(|mut stmt| stmt.execute(params![source.path, state]))
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    tx.prepare_cached("DELETE FROM scan_state WHERE path = ?1")
+                        .and_then(|mut stmt| stmt.execute([source.path]))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(inserted)
+        })();
+        batch.clear();
+        match result {
+            Ok(count) => stats.inserted += count,
+            Err(e) => stats.errors.push(format!("{}: {e}", parser.id())),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn apply_records(
         &mut self,
         agent: &str,
@@ -367,93 +447,130 @@ impl Store {
         pricing: &Pricing,
     ) -> Result<usize, String> {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
-        let mut inserted = 0usize;
-        // Prior OpenCode scans treated the tool name "skill" as a generic tool,
-        // including failed calls. Revisit just those turns even when no skill succeeded.
-        let mut legacy = std::collections::HashSet::new();
-        if agent == "opencode" {
-            let mut stmt = tx
-                .prepare("SELECT usage_id FROM turn_tools WHERE kind = 'tool' AND name = 'skill'")
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(|e| e.to_string())?;
-            legacy = rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
-        }
-        for rec in records {
-            let (cost_micros, cost_source) = match rec.reported_cost_micros {
-                Some(c) => (c, "reported"),
-                None => match pricing.cost_micros(
-                    &rec.model_raw,
-                    rec.input,
-                    rec.output,
-                    rec.cache_read,
-                    rec.cache_write,
-                ) {
-                    Some(c) => (c, "priced"),
-                    None => (0, "unpriced"),
-                },
-            };
-            let (day, tz_off_min) = local_day(rec.ts_ms);
-            let project = rec.project_path.as_deref().and_then(project_key);
-            let (project_id, label) = match &project {
-                Some((id, label)) => (Some(id.as_str()), Some(label.as_str())),
-                None => (None, None),
-            };
-            let changed = tx
-                .execute(
-                    "INSERT OR IGNORE INTO usage(id, device_id, agent, session_id, turn_key, ts_ms, day, tz_off_min,
-                       project_id, model_raw, model, input, output, cache_read, cache_write, reasoning, cost_micros, cost_source)
-                     VALUES (?1, ?18, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-                    params![
-                        rec.id, agent, rec.session_id, rec.turn_key, rec.ts_ms, day, tz_off_min,
-                        project_id, rec.model_raw, wt_core::canonical_model(&rec.model_raw),
-                        rec.input as i64, rec.output as i64, rec.cache_read as i64, rec.cache_write as i64,
-                        rec.reasoning as i64, cost_micros, cost_source, self.device_id
-                    ],
-                )
-                .map_err(|e| e.to_string())?;
-            if let (Some(id), Some(label)) = (project_id, label) {
-                tx.execute(
-                    "INSERT INTO projects(project_id, label) VALUES (?1, ?2)
-                     ON CONFLICT(project_id) DO UPDATE SET label = excluded.label",
-                    params![id, label],
-                )
-                .map_err(|e| e.to_string())?;
-            }
-            if changed == 0 {
-                if (legacy.contains(&rec.id)
-                    || rec.tools.iter().any(|tool| {
-                        tool.kind == wt_core::ToolKind::Skill && tool.name != "unknown"
-                    }))
-                    && sync::upgrade_skills(
-                        &tx,
-                        &rec.id,
-                        &self.device_id,
-                        &sync::tool_counts(&rec.tools),
-                    )?
-                {
-                    // Only corrected records need to be sent again.
-                    tx.execute("DELETE FROM sync_exported WHERE usage_id = ?1", [&rec.id])
-                        .map_err(|e| e.to_string())?;
-                }
-                continue;
-            }
-            inserted += 1;
-            for (ord, (tool, count)) in wt_core::ToolUse::dedupe(rec.tools.clone())
-                .into_iter()
-                .enumerate()
-            {
-                tx.execute(
-                    "INSERT OR REPLACE INTO turn_tools(usage_id, ord, kind, name, server, count) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![rec.id, ord as i64, tool.kind.as_str(), tool.name, tool.server, count as i64],
-                )
-                .map_err(|e| e.to_string())?;
-            }
-        }
+        let inserted = insert_records(&tx, &self.device_id, agent, records, pricing)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(inserted)
     }
+}
+
+fn insert_records(
+    tx: &Connection,
+    device_id: &str,
+    agent: &str,
+    records: &[UsageRecord],
+    pricing: &Pricing,
+) -> Result<usize, String> {
+    let mut inserted = 0usize;
+    // Prior OpenCode scans treated the tool name "skill" as a generic tool,
+    // including failed calls. Revisit just those turns even when no skill succeeded.
+    let mut legacy = std::collections::HashSet::new();
+    if agent == "opencode" {
+        let mut stmt = tx
+            .prepare("SELECT usage_id FROM turn_tools WHERE kind = 'tool' AND name = 'skill'")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        legacy = rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    }
+    let mut previous_path = None;
+    let mut project_id = None;
+    let mut labels = std::collections::HashMap::new();
+    let mut usage = tx.prepare_cached(
+            "INSERT OR IGNORE INTO usage(id, device_id, agent, session_id, turn_key, ts_ms, day, tz_off_min,
+               project_id, model_raw, model, input, output, cache_read, cache_write, reasoning, cost_micros, cost_source)
+             VALUES (?1, ?18, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+        ).map_err(|e| e.to_string())?;
+    let mut tools = tx.prepare_cached(
+            "INSERT OR REPLACE INTO turn_tools(usage_id, ord, kind, name, server, count) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+        ).map_err(|e| e.to_string())?;
+    for rec in records {
+        let (cost_micros, cost_source) = match rec.reported_cost_micros {
+            Some(c) => (c, "reported"),
+            None => match pricing.cost_micros(
+                &rec.model_raw,
+                rec.input,
+                rec.output,
+                rec.cache_read,
+                rec.cache_write,
+            ) {
+                Some(c) => (c, "priced"),
+                None => (0, "unpriced"),
+            },
+        };
+        let (day, tz_off_min) = local_day(rec.ts_ms);
+        // Consecutive turns usually share one project. Keep the last label for
+        // each ID even when the same path is spelled with different casing.
+        if previous_path != rec.project_path.as_deref() {
+            previous_path = rec.project_path.as_deref();
+            project_id = previous_path.and_then(project_key).map(|(id, label)| {
+                labels.insert(id.clone(), label);
+                id
+            });
+        }
+        let changed = usage
+            .execute(params![
+                rec.id,
+                agent,
+                rec.session_id,
+                rec.turn_key,
+                rec.ts_ms,
+                day,
+                tz_off_min,
+                project_id,
+                rec.model_raw,
+                wt_core::canonical_model(&rec.model_raw),
+                rec.input as i64,
+                rec.output as i64,
+                rec.cache_read as i64,
+                rec.cache_write as i64,
+                rec.reasoning as i64,
+                cost_micros,
+                cost_source,
+                device_id
+            ])
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            if (legacy.contains(&rec.id)
+                || rec
+                    .tools
+                    .iter()
+                    .any(|tool| tool.kind == wt_core::ToolKind::Skill && tool.name != "unknown"))
+                && sync::upgrade_skills(tx, &rec.id, device_id, &sync::tool_counts(&rec.tools))?
+            {
+                // Only corrected records need to be sent again.
+                tx.execute("DELETE FROM sync_exported WHERE usage_id = ?1", [&rec.id])
+                    .map_err(|e| e.to_string())?;
+            }
+            continue;
+        }
+        inserted += 1;
+        for (ord, (tool, count)) in wt_core::ToolUse::dedupe(rec.tools.clone())
+            .into_iter()
+            .enumerate()
+        {
+            tools
+                .execute(params![
+                    rec.id,
+                    ord as i64,
+                    tool.kind.as_str(),
+                    tool.name,
+                    tool.server,
+                    count as i64
+                ])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let mut project = tx.prepare_cached(
+            "INSERT INTO projects(project_id, label) VALUES (?1, ?2)
+             ON CONFLICT(project_id) DO UPDATE SET label = excluded.label WHERE label != excluded.label"
+        ).map_err(|e| e.to_string())?;
+    for (id, label) in labels {
+        project
+            .execute(params![id, label])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(inserted)
 }
 
 pub fn now_ms() -> i64 {
@@ -591,6 +708,74 @@ fn mtime_ns(m: &std::fs::Metadata) -> i64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+#[test]
+fn failed_source_rolls_back_its_rows_and_retries_without_losing_other_files() {
+    use wt_parsers::{Parser, codex::Codex};
+
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let parser = Codex;
+    let pricing = Pricing::bundled();
+    let mut stats = ScanStats::default();
+    let source = |path: &str, ids: &[&str]| Source {
+        path: path.to_owned(),
+        mtime_ns: 1,
+        size: 1,
+        parsed: Ok(wt_parsers::Parsed {
+            records: ids
+                .iter()
+                .map(|id| UsageRecord {
+                    id: id.to_string(),
+                    agent: parser.id(),
+                    session_id: path.to_string(),
+                    turn_key: id.to_string(),
+                    ts_ms: 1,
+                    project_path: None,
+                    model_raw: "test".into(),
+                    input: 1,
+                    output: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    reasoning: 0,
+                    reported_cost_micros: None,
+                    tools: Vec::new(),
+                })
+                .collect(),
+            checkpoint: Some("saved".into()),
+        }),
+    };
+    store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER fail_insert BEFORE INSERT ON usage WHEN NEW.id = 'bad'
+         BEGIN SELECT RAISE(ABORT, 'test error'); END;",
+        )
+        .unwrap();
+    let mut batch = vec![
+        source("first", &["good"]),
+        source("second", &["partial", "bad"]),
+    ];
+    store.write_batch(&parser, &mut batch, &pricing, &mut stats);
+    assert_eq!(stats.inserted, 1);
+    assert_eq!(stats.errors.len(), 1);
+    assert!(store.previous_source("second", &parser).is_none());
+    assert_eq!(
+        store
+            .previous_source("first", &parser)
+            .unwrap()
+            .checkpoint
+            .as_deref(),
+        Some("saved")
+    );
+    store
+        .conn
+        .execute_batch("DROP TRIGGER fail_insert")
+        .unwrap();
+    batch.push(source("second", &["partial", "bad"]));
+    store.write_batch(&parser, &mut batch, &pricing, &mut stats);
+    assert_eq!(stats.inserted, 3);
 }
 
 #[cfg(test)]

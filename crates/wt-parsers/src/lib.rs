@@ -2,7 +2,7 @@
 //! with deterministic ids; re-parsing the same source never duplicates a record.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use wt_core::{ToolUse, UsageRecord};
 
@@ -11,6 +11,11 @@ pub mod codex;
 pub mod omp;
 pub mod opencode;
 pub mod zcode;
+
+pub struct Parsed {
+    pub records: Vec<UsageRecord>,
+    pub checkpoint: Option<String>,
+}
 
 pub trait Parser: Send + Sync {
     fn id(&self) -> &'static str;
@@ -21,6 +26,14 @@ pub trait Parser: Send + Sync {
     /// Source files/databases currently present on disk.
     fn files(&self) -> Vec<PathBuf>;
     fn parse(&self, path: &Path) -> Result<Vec<UsageRecord>, String>;
+
+    /// Parsers that can safely resume an appended file may persist their context.
+    fn scan(&self, path: &Path, _checkpoint: Option<&str>) -> Result<Parsed, String> {
+        Ok(Parsed {
+            records: self.parse(path)?,
+            checkpoint: None,
+        })
+    }
 }
 
 pub fn all() -> Vec<Box<dyn Parser>> {
@@ -64,27 +77,74 @@ pub(crate) fn jsonl_files(root: &Path, predicate: &dyn Fn(&str) -> bool) -> Vec<
     out
 }
 
-/// Streams lines from plain or zstd-compressed text files.
-pub(crate) fn for_each_line(
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LogCheckpoint<S> {
+    offset: u64,
+    digest: String,
+    state: S,
+}
+
+/// Resume only after verifying the entire prefix. A larger file might be a
+/// replacement, and a writer can leave the last JSON line unfinished.
+fn scan_lines<S: serde::Serialize + serde::de::DeserializeOwned>(
     path: &Path,
-    mut f: impl FnMut(&str) -> Result<(), String>,
-) -> Result<(), String> {
-    let file = File::open(path).map_err(|e| format!("open: {e}"))?;
-    let reader: Box<dyn BufRead> = if path.extension().is_some_and(|e| e == "zst") {
+    previous: Option<&str>,
+    mut state: S,
+    mut parse: impl FnMut(&mut S, &str) -> Result<(), String>,
+) -> Result<(S, Option<String>), String> {
+    let mut file = File::open(path).map_err(|e| format!("open: {e}"))?;
+    let compressed = path.extension().is_some_and(|e| e == "zst");
+    let mut hash = blake3::Hasher::new();
+    let mut offset = 0;
+    if !compressed
+        && let Some(saved) = previous.and_then(|s| serde_json::from_str::<LogCheckpoint<S>>(s).ok())
+    {
+        hash.update_reader((&mut file).take(saved.offset))
+            .map_err(|e| e.to_string())?;
+        if file.stream_position().map_err(|e| e.to_string())? == saved.offset
+            && hash.finalize().to_hex().as_str() == saved.digest
+        {
+            state = saved.state;
+            offset = saved.offset;
+        } else {
+            file.rewind().map_err(|e| e.to_string())?;
+            hash.reset();
+        }
+    }
+    let mut reader: Box<dyn BufRead> = if compressed {
         let dec = zstd::stream::read::Decoder::new(file).map_err(|e| format!("zstd: {e}"))?;
         Box::new(BufReader::new(dec))
     } else {
-        Box::new(BufReader::new(file))
+        Box::new(BufReader::with_capacity(64 * 1024, file))
     };
-    for line in reader.lines() {
-        let line = line.map_err(|e| format!("read: {e}"))?;
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+    let mut complete = true;
+    let mut buffer = String::new();
+    while reader
+        .read_line(&mut buffer)
+        .map_err(|e| format!("read: {e}"))?
+        != 0
+    {
+        complete = buffer.ends_with('\n');
+        if !compressed {
+            offset += buffer.len() as u64;
+            hash.update(buffer.as_bytes());
         }
-        f(line)?;
+        let line = buffer.trim();
+        if !line.is_empty() {
+            parse(&mut state, line)?;
+        }
+        buffer.clear();
     }
-    Ok(())
+    if compressed || !complete {
+        return Ok((state, None));
+    }
+    let saved = LogCheckpoint {
+        offset,
+        digest: hash.finalize().to_hex().to_string(),
+        state: &state,
+    };
+    let checkpoint = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
+    Ok((state, Some(checkpoint)))
 }
 
 pub(crate) fn parse_json(line: &str) -> Option<serde_json::Value> {

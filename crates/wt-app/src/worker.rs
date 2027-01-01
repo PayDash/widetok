@@ -246,7 +246,7 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                 last_query = query.clone();
                 let price =
                     Pricing::load_cache(&pricing_cache_path()).unwrap_or_else(Pricing::bundled);
-                let res = ensure_store(&mut store, &db).and_then(|s| {
+                let res = ensure_store(&mut store, &db).map(|s| {
                     let stats = s.scan(&price, full);
                     if stats.errors.is_empty() {
                         last_successful_scan = Some(wt_store::now_ms());
@@ -260,34 +260,42 @@ pub(super) fn worker(jobs: Receiver<Job>, out: Sender<Msg>, slot: WakeSlot) {
                             completed_ms: last_successful_scan,
                         }),
                     );
+                    // Show local results immediately, even when the first sync takes minutes.
+                    match s.report_query(&query) {
+                        Ok(report) => deliver(&out, &slot, Msg::Loaded(Box::new(report))),
+                        Err(e) => deliver(&out, &slot, Msg::Failed(format!("scan: {e}"))),
+                    }
                     deliver_allowances(&out, &slot);
-                    let synced = config.clone().map(|cfg| (cfg.clone(), exchange(s, &cfg)));
-                    let report = s.report_query(&query)?;
-                    Ok((synced, report))
+                    config.clone().map(|cfg| (cfg.clone(), exchange(s, &cfg)))
                 });
                 next_scan = Instant::now() + SCAN_INTERVAL;
                 match res {
-                    Ok((synced, report)) => {
-                        if let Some((cfg, outcome)) = synced {
-                            sync_failed = outcome.is_err();
-                            telegram = outcome.as_ref().ok().and_then(|out| out.telegram);
-                            next_sync = sync_deadline(telegram);
-                            let update = match outcome {
-                                Ok(outcome) => SyncUpdate {
-                                    config: Some(cfg),
-                                    outcome: Some(outcome),
-                                    error: None,
-                                },
-                                Err(e) => SyncUpdate {
-                                    config: Some(cfg),
-                                    outcome: None,
-                                    error: Some(format!("sync: {e}")),
-                                },
-                            };
-                            deliver(&out, &slot, Msg::Synced(Box::new(update)));
+                    Ok(Some((cfg, outcome))) => {
+                        let refresh = outcome.as_ref().is_ok_and(|o| o.imported_records > 0);
+                        sync_failed = outcome.is_err();
+                        telegram = outcome.as_ref().ok().and_then(|out| out.telegram);
+                        next_sync = sync_deadline(telegram);
+                        let update = match outcome {
+                            Ok(outcome) => SyncUpdate {
+                                config: Some(cfg),
+                                outcome: Some(outcome),
+                                error: None,
+                            },
+                            Err(e) => SyncUpdate {
+                                config: Some(cfg),
+                                outcome: None,
+                                error: Some(format!("sync: {e}")),
+                            },
+                        };
+                        deliver(&out, &slot, Msg::Synced(Box::new(update)));
+                        if refresh && let Some(s) = store.as_ref() {
+                            match s.report_query(&query) {
+                                Ok(report) => deliver(&out, &slot, Msg::Loaded(Box::new(report))),
+                                Err(e) => deliver(&out, &slot, Msg::Failed(format!("scan: {e}"))),
+                            }
                         }
-                        deliver(&out, &slot, Msg::Loaded(Box::new(report)));
                     }
+                    Ok(None) => {}
                     Err(e) => deliver(&out, &slot, Msg::Failed(format!("scan: {e}"))),
                 }
             }

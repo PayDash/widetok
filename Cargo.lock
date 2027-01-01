@@ -2275,8 +2275,10 @@ dependencies = [
 name = "wt-parsers"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "chrono",
  "rusqlite",
+ "serde",
  "serde_json",
  "walkdir",
  "wt-core",

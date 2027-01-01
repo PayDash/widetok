@@ -2,7 +2,7 @@
 //! Each assistant message with `usage` is one billing event; content blocks
 //! carry tool calls (MCP tools are named `mcp__server__tool`).
 
-use crate::{Parser, for_each_line, home, iso_ms, jsonl_files, parse_json, s, u};
+use crate::{Parser, home, iso_ms, jsonl_files, parse_json, s, u};
 use std::path::{Path, PathBuf};
 use wt_core::{UsageRecord, record_id};
 
@@ -29,8 +29,12 @@ impl Parser for Claude {
     }
 
     fn parse(&self, path: &Path) -> Result<Vec<UsageRecord>, String> {
+        Ok(self.scan(path, None)?.records)
+    }
+
+    fn scan(&self, path: &Path, checkpoint: Option<&str>) -> Result<crate::Parsed, String> {
         let mut out = Vec::new();
-        for_each_line(path, |line| {
+        let (_, checkpoint) = crate::scan_lines(path, checkpoint, (), |_, line| {
             let Some(o) = parse_json(line) else {
                 return Ok(());
             };
@@ -103,7 +107,10 @@ impl Parser for Claude {
             });
             Ok(())
         })?;
-        Ok(out)
+        Ok(crate::Parsed {
+            records: out,
+            checkpoint,
+        })
     }
 }
 

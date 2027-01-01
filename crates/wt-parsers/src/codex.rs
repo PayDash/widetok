@@ -3,7 +3,8 @@
 //! `last_token_usage` is the per-response delta. Tool calls seen since the
 //! previous usage entry are attributed to it.
 
-use crate::{Parser, for_each_line, home, iso_ms, jsonl_files, parse_json, s, u};
+use crate::{Parser, home, iso_ms, jsonl_files, parse_json, s, u};
+
 use std::path::{Path, PathBuf};
 use wt_core::{ToolKind, ToolUse, UsageRecord, record_id};
 
@@ -91,7 +92,7 @@ fn file_allowance(path: &Path) -> Option<CodexAllowance> {
     use std::io::{Read, Seek, SeekFrom};
     if path.extension().is_some_and(|ext| ext == "zst") {
         let mut latest = None;
-        for_each_line(path, |line| {
+        crate::scan_lines(path, None, (), |_, line| {
             if let Some(snapshot) = allowance(line) {
                 latest = Some(snapshot);
             }
@@ -154,132 +155,158 @@ impl Parser for Codex {
     }
 
     fn parse(&self, path: &Path) -> Result<Vec<UsageRecord>, String> {
-        let mut session_id = String::new();
-        let mut cwd: Option<String> = None;
-        let mut model = String::from("unknown");
+        Ok(self.scan(path, None)?.records)
+    }
+
+    fn scan(&self, path: &Path, checkpoint: Option<&str>) -> Result<crate::Parsed, String> {
         let mut pending: Vec<ToolUse> = Vec::new();
         let mut fallback_tools = Vec::new();
         let mut last_total = None;
         let mut primary: Vec<UsageRecord> = Vec::new();
         let mut fallback: Vec<UsageRecord> = Vec::new();
-        let mut ordinal: u64 = 0;
-
-        for_each_line(path, |line| {
-            ordinal += 1;
-            let Some(o) = parse_json(line) else {
-                return Ok(());
-            };
-            let pl = o.get("payload").unwrap_or(&serde_json::Value::Null);
-            let ts = iso_ms(o.get("timestamp")).unwrap_or(0);
-            match s(o.get("type")) {
-                "session_meta" => {
-                    session_id = s(pl.get("session_id")).to_string();
-                    if session_id.is_empty() {
-                        session_id = s(pl.get("id")).to_string();
+        let (session, checkpoint) =
+            crate::scan_lines(path, checkpoint, Session::default(), |state, line| {
+                state.ordinal += 1;
+                let ordinal = state.ordinal;
+                let Some(o) = parse_json(line) else {
+                    return Ok(());
+                };
+                let pl = o.get("payload").unwrap_or(&serde_json::Value::Null);
+                let ts = iso_ms(o.get("timestamp")).unwrap_or(0);
+                match s(o.get("type")) {
+                    "session_meta" => {
+                        state.session_id = s(pl.get("session_id")).to_string();
+                        if state.session_id.is_empty() {
+                            state.session_id = s(pl.get("id")).to_string();
+                        }
+                        if let Some(c) = pl.get("cwd").and_then(|v| v.as_str()) {
+                            state.cwd = Some(c.to_string());
+                        }
                     }
-                    if let Some(c) = pl.get("cwd").and_then(|v| v.as_str()) {
-                        cwd = Some(c.to_string());
+                    "turn_context" => {
+                        if let Some(m) = pl.get("model").and_then(|v| v.as_str()) {
+                            state.model = m.to_string();
+                        }
                     }
-                }
-                "turn_context" => {
-                    if let Some(m) = pl.get("model").and_then(|v| v.as_str()) {
-                        model = m.to_string();
-                    }
-                }
-                "response_item" => {
-                    let tool = match s(pl.get("type")) {
-                        "function_call" => {
-                            let name = s(pl.get("name"));
-                            let is_shell = name.contains("shell") || name.contains("exec");
-                            let args = pl.get("arguments").and_then(|a| a.as_str());
-                            Some(if is_shell {
-                                let cmd = args.and_then(extract_cmd);
-                                if let Some(skill) = cmd.as_deref().and_then(crate::shell_skill) {
-                                    ToolUse::classify("Skill", Some(skill))
-                                } else {
-                                    ToolUse {
-                                        kind: ToolKind::Shell,
-                                        name: cmd
-                                            .as_deref()
-                                            .and_then(wt_core::first_word)
-                                            .unwrap_or(name)
-                                            .to_string(),
-                                        server: None,
+                    "response_item" => {
+                        let tool = match s(pl.get("type")) {
+                            "function_call" => {
+                                let name = s(pl.get("name"));
+                                let is_shell = name.contains("shell") || name.contains("exec");
+                                let args = pl.get("arguments").and_then(|a| a.as_str());
+                                Some(if is_shell {
+                                    let cmd = args.and_then(extract_cmd);
+                                    if let Some(skill) = cmd.as_deref().and_then(crate::shell_skill)
+                                    {
+                                        ToolUse::classify("Skill", Some(skill))
+                                    } else {
+                                        ToolUse {
+                                            kind: ToolKind::Shell,
+                                            name: cmd
+                                                .as_deref()
+                                                .and_then(wt_core::first_word)
+                                                .unwrap_or(name)
+                                                .to_string(),
+                                            server: None,
+                                        }
                                     }
-                                }
+                                } else {
+                                    let input = args.and_then(parse_json).unwrap_or_default();
+                                    crate::tool(name, &input)
+                                })
+                            }
+                            "custom_tool_call" => Some(ToolUse::classify(s(pl.get("name")), None)),
+                            "local_shell_call" => Some(ToolUse::new(ToolKind::Shell, "shell")),
+                            "web_search_call" => Some(ToolUse::classify("web_search", None)),
+                            _ => None,
+                        };
+                        if let Some(t) = tool {
+                            if !state.primary {
+                                fallback_tools.push(t.clone());
+                            }
+                            pending.push(t);
+                        }
+                    }
+                    "token_usage_record" => {
+                        let id_tail = {
+                            let r = s(pl.get("response_id"));
+                            if r.is_empty() {
+                                format!("o{ordinal}")
                             } else {
-                                let input = args.and_then(parse_json).unwrap_or_default();
-                                crate::tool(name, &input)
-                            })
-                        }
-                        "custom_tool_call" => Some(ToolUse::classify(s(pl.get("name")), None)),
-                        "local_shell_call" => Some(ToolUse::new(ToolKind::Shell, "shell")),
-                        "web_search_call" => Some(ToolUse::classify("web_search", None)),
-                        _ => None,
-                    };
-                    if let Some(t) = tool {
-                        fallback_tools.push(t.clone());
-                        pending.push(t);
-                    }
-                }
-                "token_usage_record" => {
-                    let id_tail = {
-                        let r = s(pl.get("response_id"));
-                        if r.is_empty() {
-                            format!("o{ordinal}")
-                        } else {
-                            r.to_string()
-                        }
-                    };
-                    let Some(usage) = pl.get("usage") else {
-                        return Ok(());
-                    };
-                    let rec = make_record(
-                        &session_id,
-                        &id_tail,
-                        &model,
-                        &cwd,
-                        ts,
-                        usage,
-                        std::mem::take(&mut pending),
-                    );
-                    if let Some(r) = rec {
-                        primary.push(r);
-                    }
-                }
-                "event_msg" if s(pl.get("type")) == "token_count" => {
-                    let Some(last) = pl.get("info").and_then(|i| i.get("last_token_usage")) else {
-                        return Ok(());
-                    };
-                    // Codex may repeat the last usage when reporting rate limits.
-                    if let Some(total) = pl["info"].get("total_token_usage") {
-                        if last_total.as_ref() == Some(total) {
+                                r.to_string()
+                            }
+                        };
+                        let Some(usage) = pl.get("usage") else {
                             return Ok(());
+                        };
+                        let rec = make_record(
+                            &state.session_id,
+                            &id_tail,
+                            &state.model,
+                            &state.cwd,
+                            ts,
+                            usage,
+                            std::mem::take(&mut pending),
+                        );
+                        if let Some(r) = rec {
+                            state.primary = true;
+                            primary.push(r);
                         }
-                        last_total = Some(total.clone());
                     }
-                    let rec = make_record(
-                        &session_id,
-                        &format!("o{ordinal}"),
-                        &model,
-                        &cwd,
-                        ts,
-                        last,
-                        std::mem::take(&mut fallback_tools),
-                    );
-                    if let Some(r) = rec {
-                        fallback.push(r);
+                    "event_msg" if !state.primary && s(pl.get("type")) == "token_count" => {
+                        let Some(last) = pl.get("info").and_then(|i| i.get("last_token_usage"))
+                        else {
+                            return Ok(());
+                        };
+                        // Codex may repeat the last usage when reporting rate limits.
+                        if let Some(total) = pl["info"].get("total_token_usage") {
+                            if last_total.as_ref() == Some(total) {
+                                return Ok(());
+                            }
+                            last_total = Some(total.clone());
+                        }
+                        let rec = make_record(
+                            &state.session_id,
+                            &format!("o{ordinal}"),
+                            &state.model,
+                            &state.cwd,
+                            ts,
+                            last,
+                            std::mem::take(&mut fallback_tools),
+                        );
+                        if let Some(r) = rec {
+                            fallback.push(r);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        let checkpoint = checkpoint.filter(|_| session.primary && pending.is_empty());
+        Ok(crate::Parsed {
+            records: if session.primary { primary } else { fallback },
+            checkpoint,
+        })
+    }
+}
 
-        if !primary.is_empty() {
-            Ok(primary)
-        } else {
-            Ok(fallback)
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Session {
+    primary: bool,
+    session_id: String,
+    cwd: Option<String>,
+    model: String,
+    ordinal: u64,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            primary: false,
+            session_id: String::new(),
+            cwd: None,
+            model: "unknown".into(),
+            ordinal: 0,
         }
     }
 }
@@ -368,6 +395,35 @@ mod tests {
         assert_eq!(latest.windows[1].minutes, 10080);
         assert!(allowance(&snapshot.replace("codex", "other")).is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resumed_rollouts_match_full_parsing_and_reject_rewritten_prefixes() {
+        let dir = crate::testutil::temp_dir("codex-resume");
+        let file = dir.join("rollout-test.jsonl");
+        let meta = r#"{"type":"session_meta","payload":{"id":"demo","cwd":"C:\\work"}}"#;
+        let context = r#"{"type":"turn_context","payload":{"model":"gpt-5-codex"}}"#;
+        let usage = r#"{"type":"token_usage_record","payload":{"usage":{"input_tokens":42}}}"#;
+        let tool = r#"{"type":"response_item","payload":{"type":"local_shell_call"}}"#;
+        let prefix = format!("{meta}\n{context}\n{usage}\n");
+        std::fs::write(&file, &prefix).unwrap();
+        let first = Codex.scan(&file, None).unwrap();
+        let checkpoint = first.checkpoint.as_deref().unwrap();
+        std::fs::write(&file, format!("{prefix}{tool}\n{{")).unwrap();
+        let partial = Codex.scan(&file, Some(checkpoint)).unwrap();
+        assert!(partial.records.is_empty());
+        assert!(partial.checkpoint.is_none());
+        let complete = format!("{prefix}{tool}\n{usage}\n");
+        std::fs::write(&file, &complete).unwrap();
+        let resumed = Codex.scan(&file, Some(checkpoint)).unwrap();
+        let full = Codex.parse(&file).unwrap();
+        assert_eq!(resumed.records, full[1..]);
+        assert_eq!(resumed.records[0].tools.len(), 1);
+        std::fs::write(&file, complete.replace("demo", "next")).unwrap();
+        let replaced = Codex.scan(&file, Some(checkpoint)).unwrap();
+        assert_eq!(replaced.records, Codex.parse(&file).unwrap());
+        assert_eq!(replaced.records.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

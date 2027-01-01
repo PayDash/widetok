@@ -2,7 +2,7 @@
 //! Forked sessions copy their parent's entries verbatim, so record ids exclude
 //! the session/file and use the entry id + timestamp: copied history counts once.
 
-use crate::{Parser, epoch_ms, for_each_line, home, jsonl_files, parse_json, s, u};
+use crate::{Parser, epoch_ms, home, jsonl_files, parse_json, s, u};
 use std::path::{Path, PathBuf};
 use wt_core::{UsageRecord, record_id};
 
@@ -28,34 +28,47 @@ fn list(agent: &str) -> Vec<PathBuf> {
     jsonl_files(&sessions_root(agent), &|name| name.ends_with(".jsonl"))
 }
 
-fn parse_file(agent: &'static str, path: &Path) -> Result<Vec<UsageRecord>, String> {
-    let mut session_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("session")
-        .to_string();
-    let mut cwd: Option<String> = None;
-    let mut current_model: Option<String> = None;
-    let mut out = Vec::new();
-    let mut line_no: u64 = 0;
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Session {
+    session_id: String,
+    cwd: Option<String>,
+    current_model: Option<String>,
+    line_no: u64,
+}
 
-    for_each_line(path, |line| {
-        line_no += 1;
+fn parse_file(
+    agent: &'static str,
+    path: &Path,
+    checkpoint: Option<&str>,
+) -> Result<crate::Parsed, String> {
+    let session = Session {
+        session_id: path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("session")
+            .to_string(),
+        cwd: None,
+        current_model: None,
+        line_no: 0,
+    };
+    let mut out = Vec::new();
+    let (_, checkpoint) = crate::scan_lines(path, checkpoint, session, |state, line| {
+        state.line_no += 1;
         let Some(o) = parse_json(line) else {
             return Ok(());
         };
         match s(o.get("type")) {
             "session" => {
                 if let Some(id) = o.get("id").and_then(|v| v.as_str()) {
-                    session_id = id.to_string();
+                    state.session_id = id.to_string();
                 }
                 if let Some(c) = o.get("cwd").and_then(|v| v.as_str()) {
-                    cwd = Some(c.to_string());
+                    state.cwd = Some(c.to_string());
                 }
             }
             "model_change" => {
                 if let Some(m) = o.get("model").and_then(|v| v.as_str()) {
-                    current_model = Some(m.to_string());
+                    state.current_model = Some(m.to_string());
                 }
             }
             "message" => {
@@ -89,7 +102,7 @@ fn parse_file(agent: &'static str, path: &Path) -> Result<Vec<UsageRecord>, Stri
                     .get("model")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
-                    .or_else(|| current_model.clone())
+                    .or_else(|| state.current_model.clone())
                     .unwrap_or_else(|| "unknown".to_string());
                 let cost = usage
                     .get("cost")
@@ -123,14 +136,14 @@ fn parse_file(agent: &'static str, path: &Path) -> Result<Vec<UsageRecord>, Stri
                             .and_then(|v| v.as_str())
                             .map(str::to_string)
                     })
-                    .unwrap_or_else(|| format!("{session_id}:{line_no}"));
+                    .unwrap_or_else(|| format!("{}:{}", state.session_id, state.line_no));
                 out.push(UsageRecord {
                     id: record_id(&[agent, &entry_id, &ts.to_string()]),
                     agent,
-                    session_id: session_id.clone(),
+                    session_id: state.session_id.clone(),
                     turn_key: entry_id,
                     ts_ms: ts,
-                    project_path: cwd.clone(),
+                    project_path: state.cwd.clone(),
                     model_raw: model,
                     input,
                     output,
@@ -145,7 +158,10 @@ fn parse_file(agent: &'static str, path: &Path) -> Result<Vec<UsageRecord>, Stri
         }
         Ok(())
     })?;
-    Ok(out)
+    Ok(crate::Parsed {
+        records: out,
+        checkpoint,
+    })
 }
 
 impl Parser for Omp {
@@ -159,7 +175,10 @@ impl Parser for Omp {
         list("omp")
     }
     fn parse(&self, path: &Path) -> Result<Vec<UsageRecord>, String> {
-        parse_file("omp", path)
+        Ok(self.scan(path, None)?.records)
+    }
+    fn scan(&self, path: &Path, checkpoint: Option<&str>) -> Result<crate::Parsed, String> {
+        parse_file("omp", path, checkpoint)
     }
 }
 
@@ -174,7 +193,10 @@ impl Parser for Pi {
         list("pi")
     }
     fn parse(&self, path: &Path) -> Result<Vec<UsageRecord>, String> {
-        parse_file("pi", path)
+        Ok(self.scan(path, None)?.records)
+    }
+    fn scan(&self, path: &Path, checkpoint: Option<&str>) -> Result<crate::Parsed, String> {
+        parse_file("pi", path, checkpoint)
     }
 }
 

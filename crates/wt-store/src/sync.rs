@@ -2041,7 +2041,7 @@ fn named_calls(tools: &[SyncTool]) -> u64 {
 /// Replayed frames and rescans may supply names missing from the original turn.
 /// Only the owning device can improve its metadata and older copies cannot undo it.
 pub(crate) fn upgrade_skills(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     id: &str,
     device: &str,
     tools: &[SyncTool],
@@ -2069,7 +2069,7 @@ pub(crate) fn upgrade_skills(
     Ok(true)
 }
 
-fn write_tools(tx: &rusqlite::Transaction<'_>, id: &str, tools: &[SyncTool]) -> Result<(), String> {
+fn write_tools(tx: &rusqlite::Connection, id: &str, tools: &[SyncTool]) -> Result<(), String> {
     let mut insert = tx.prepare_cached(
         "INSERT INTO turn_tools(usage_id, ord, kind, name, server, count) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
     ).map_err(|e| e.to_string())?;
