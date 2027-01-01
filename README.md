@@ -59,6 +59,8 @@ Data lives in `%APPDATA%\Widetok` (Windows), `~/Library/Application Support/Wide
 
 Choose **Today**, **This week**, **This month** or **This year** to filter every usage tab. The left arrow goes back one period, the right arrow moves forward and clicking the selected period returns to the current one. Older periods show their date, week, month or year. Weeks start on Monday. Dates use your computer's local time. The CLI still accepts trailing windows through `--days`.
 
+> **Why do the totals match?** On the first day of each month, **Today** and **This month** cover the same hours. On January 1, **This year** also starts at midnight that day, so all three show the same token count, even with **All devices** selected. To see the previous year's total, select **This year** and click **‹** once.
+
 - **Overview** – compare usage with the preceding calendar period. The chart groups a day by hour, weeks and months by day, and a year by week. The cost tile flags calls with missing prices. **Cache hit rate** is the percentage of input tokens read from cache. The badge shows the change in percentage points from the preceding period. Hover for the exact counts.
 - **Agent harnesses / Models / Projects / Tools / Sessions** – see ranked breakdowns and recent sessions for the selected period. Filter by device and harness.
 - **Devices** – every known computer, including ones with no recorded activity in the period, with its name and operating system. Device and harness filters on other tabs do not narrow this comparison.
